@@ -140,7 +140,9 @@ def build_inventory(source, destination, *, reserve_bytes=DEFAULT_RESERVE_BYTES)
         for entry in ordered:
             path = Path(entry.path)
             relative = path.relative_to(root).as_posix()
-            snapshot = entry.stat(follow_symlinks=False)
+            # Use the same fresh, non-following API for both snapshots. Windows
+            # DirEntry.stat() omits device/inode IDs and would falsely differ.
+            snapshot = path.lstat()
             if is_link(snapshot):
                 warnings.append(f'skipped_symlink: {relative}')
             elif stat.S_ISDIR(snapshot.st_mode):

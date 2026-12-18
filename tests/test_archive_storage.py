@@ -3,8 +3,10 @@ import sqlite3
 import sys
 import tempfile
 import unittest
+from contextlib import nullcontext
 from pathlib import Path
-from unittest.mock import patch
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'src'))
 from archive.database import ImportJournal
@@ -131,3 +133,16 @@ class InventoryTests(unittest.TestCase):
         with patch('archive.storage._classify', side_effect=change_file):
             with self.assertRaisesRegex(OSError, 'changed'):
                 build_inventory(self.source, self.target)
+
+    def test_windows_direntry_identity_does_not_reject_unchanged_file(self):
+        path = self.source.resolve() / 'photo.jpg'
+        path.write_bytes(b'unchanged')
+        info = path.lstat()
+        # Windows directory enumeration omits identity, while path stats supply it.
+        cached = SimpleNamespace(st_mode=info.st_mode, st_dev=0, st_ino=0,
+                                 st_size=info.st_size, st_mtime_ns=info.st_mtime_ns)
+        entry = SimpleNamespace(name=path.name, path=str(path), stat=Mock(return_value=cached))
+        with patch('archive.storage.os.scandir', return_value=nullcontext([entry])):
+            inventory = build_inventory(self.source, self.target, reserve_bytes=0)
+        self.assertEqual(len(inventory.files), 1)
+        self.assertEqual(inventory.files[0].size_bytes, len(b'unchanged'))
