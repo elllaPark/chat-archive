@@ -1,0 +1,217 @@
+# Electron Managed Import Integration Plan
+
+## Goal
+
+Connect the existing Python managed archive importer to the desktop app without weakening source preservation, verification, or recovery guarantees. This task documents the integration only; no implementation changes are included.
+
+## Problem
+
+The Electron UI still uses a source-dependent JSON cache importer. The managed Python importer on the safe-import and portability branches is not connected to the app. Users need to choose an export folder and a separate archive destination, recover interrupted work, and reopen a completed archive without the original export.
+
+## Current behavior
+
+- `src/electron/main.js` scans only direct child `.txt` files, spawns the parser for each file, merges all messages in memory, and writes `userData/archives/<path-hash>/index.json`.
+- The picker chooses only a source. Registration stores that source path; there is no destination picker or managed import job integration.
+- `addByPath` checks `archiveID` instead of `archiveId`. Renderer drop handling relies on `File.path`, guesses a directory from an empty MIME type, and opens the result twice.
+- Preload exposes arbitrary synchronous JSON reading and requests `getUserDataPath`, but no corresponding main-process handler exists. The window enables Node integration and disables sandboxing.
+- Renderer reads and renders every message at once, inserts sender names through `innerHTML`, and hardcodes the current user. These assumptions must not carry into a managed reader.
+- The Python managed CLI now on main provides `import`, `resume`, and `inspect`, with a final count/identity JSON summary. It does not yet provide message-page queries, progress events, cooperative cancellation, or structured error responses.
+- Managed imports copy and verify originals, index into SQLite, and require database completion plus a matching manifest before reopening. Incomplete imports need their recorded source and original destination. Media inventory is not yet message-to-media matching.
+- `origin/main` at `83a56f9` includes safe import, portable storage, and the Windows CI fix through PR #5. The documentation branch was fast-forwarded to this base; no dependency cherry-picks are needed.
+
+## CI Findings
+
+Checked GitHub API on 2026-12-17 for portability commit `c20afdea6c2238b3d3b0ef6ee2ea8b8bf41382c2`.
+
+- Run: https://github.com/elllaPark/chat-archive/actions/runs/45533256323
+- Triggered 2026-11-25; completed with `failure`.
+- Ubuntu Python 3.12 and 3.13: success.
+- macOS Python 3.12 and 3.13: success.
+- Windows Python 3.12 and 3.13: failure in `Run parser and archive tests`.
+- Initial public annotations only reported exit code 1 and the log API returned HTTP 403. Authenticated browser inspection subsequently identified inconsistent DirEntry/path identity comparisons and SQLite cleanup after failed test setup.
+- Real exFAT verification remains separate from runner success.
+
+Resolved by `cfa3a9d`: both inventory snapshots use fresh non-following Path.lstat(), and tests register SQLite cleanup immediately. Run https://github.com/elllaPark/chat-archive/actions/runs/50189958821 passed all six jobs (Windows/macOS/Ubuntu, Python 3.12/3.13). This verifies the fix commit, not a new run on merge commit `83a56f9`. Backend dependencies are now merged; real exFAT and desktop GUI validation remain separate.
+
+## Plan
+
+The backend CI prerequisite is resolved. Start with a tested subprocess protocol and paged read contract, then implement the smallest picker-to-import-to-open path, add restart recovery, and only afterwards add drag/drop and cooperative progress/cancellation. Preserve the current chat layout rather than redesigning it.
+
+### First implementation milestone: backend bridge and bounded reads
+
+Deliver this as a separate feature branch from current main after this plan is reviewed. No renderer or import algorithm rewrite is part of this first milestone.
+
+- Add an opt-in protocol version 1 machine mode to the existing CLI. Initially emit only structured completion/failure responses; phase progress and cancellation remain later milestones. Keep default manual commands compatible.
+- Add a read-only message-page command for completed managed archives. Use the bounded-preview and separate-body contract below; never silently truncate stored content. Validate archive completion and schema, use parameterized SQL, and include archive identity in responses.
+- Order by `(timestamp IS NULL, timestamp, id)` ascending, placing missing timestamps last and using the database ID to break ties. Cursor validation must bind to archive identity and ordering version; malformed or mismatched cursors fail explicitly. No timestamp timezone conversion in the query layer.
+- Add a main-process adapter that resolves a trusted development Python executable, launches without a shell, checks protocol version, bounds output, and rejects missing runtime, invalid JSON, nonzero exits and missing completion. A caller supplies only main-approved paths. Do not expose the adapter to the renderer yet.
+- Test real synthetic Python subprocess round trips plus mocked JS lifecycle failures. Verify paging does not duplicate or omit equal-time/null-time records, and the reader never writes archive data.
+- Expected files for this slice: `src/archive/__main__.py`, proposed `src/archive/protocol.py` and `queries.py`, proposed `src/electron/archiveService.js`, focused Python/JS tests, `package.json`, CI and README. Update this plan with actual decisions before editing implementation code.
+- Done means import/inspect/page/body-chunk requests can be invoked through the adapter with validated responses and passing tests. It does not mean folder picker, UI, registry, resume controls or drag/drop are connected.
+
+### Long-message response contract
+
+These are agreed starting limits, to be tuned using synthetic measurements rather than treated as proven performance guarantees:
+
+| Item | Initial limit |
+| --- | --- |
+| Message page | Default 100 messages, maximum 500 |
+| Serialized page response | Maximum 1 MiB (1,048,576 UTF-8 bytes), including JSON envelope, escaped strings, metadata and cursors |
+| Body preview per message | Maximum 16 KiB (16,384 UTF-8 bytes) of original body text |
+| Full-body retrieval | Separate requests, maximum 64 KiB (65,536 UTF-8 bytes) of original body text per chunk |
+
+- Preserve the complete body in SQLite and retain the original export. Previewing and chunking are read/display behavior only, never a storage mutation.
+- Each list item includes its message ID, preview `content`, `contentTruncated`, and `contentByteLength` (UTF-8 byte length of the complete body). Explicitly mark shortened content; the UI offers an entire-message view instead of presenting a preview as complete.
+- Enforce the page budget against the actual serialized UTF-8 response, not character count or a sum of body lengths. Return fewer messages when the byte budget is reached. Reserve space for the response envelope and next cursor. Reduce a display preview further if necessary and mark it truncated; do not skip a record to make the page fit.
+- The page cursor advances only past the last returned message. The next request must neither repeat nor omit messages when byte limits are reached before count limits. A nonterminal page must make forward progress; reject unrepresentable non-body metadata with a structured error rather than loop on an empty page or silently drop it. Bound list metadata; raw diagnostic payloads do not belong in list responses.
+- Add a separate read-only body-chunk command and scoped preload method such as `archives.messageBody(archiveId, messageId, bodyCursor)`. Bind the opaque body cursor to archive identity, message identity and protocol version; it is independent of the message-page cursor. Return the body fragment, an explicit completion flag and the next body cursor when needed. Reject invalid, mismatched and out-of-range cursors.
+- Split previews and chunks only at valid UTF-8 code-point boundaries; preserve Korean text and emoji bytes without replacement characters. Chunk boundaries are transport boundaries, not visual breaks: reassembly must exactly reproduce the stored body, including multiline whitespace. Grapheme sequences may span chunks and must not acquire inserted separators.
+- The 64 KiB body-text cap does not imply a 64 KiB JSON record cap: escaping adds overhead. Define a bounded serialized body-response limit large enough for worst-case escaping plus a bounded envelope, and align the Electron adapter's record limit with it before implementing the protocol.
+- Fetch body chunks only on demand. Keep loaded text and rendered DOM bounded in the entire-message view through incremental/windowed display; do not concatenate an arbitrarily large body into one DOM node or eagerly fetch every chunk. Allow the reader to stop loading/close the view.
+- Avoid reading the complete body or full metadata into memory merely to make a preview or one chunk. Bounded SQL retrieval/encoding work must be part of the implementation and synthetic scale tests, not only bounded IPC output.
+
+## Proposed approach
+
+### Ownership and process boundary
+
+- Keep copying, hashing, SQLite writes, readiness checks, and archive queries in Python. Electron main owns dialogs, process lifecycle, approved path associations, and local registration. Renderer owns display state only.
+- Use `spawn` with an argument array and no shell. Resolve the Python executable and module root centrally; use a controlled `PYTHONPATH`/working directory rather than the launcher's current directory. Support an explicit development runtime setting and report missing/incompatible Python before creating an import. A standalone release must bundle a runtime or packaged backend; it must not require users to install Python.
+- Add an opt-in machine-readable CLI protocol so existing manual CLI behavior remains compatible. Define versioned bounded JSON-line messages such as `started`, `progress`, `warning`, `completed`, and `failed`. Reserve stdout for protocol data. Cap and sanitize stderr; do not send traceback paths or chat contents to the renderer by default.
+- Consider success only after a valid completion response, exit code zero, and managed archive inspection. Reject malformed/truncated output, oversized records, and contradictory response/exit status. A process crash never registers an archive as ready.
+
+### Picker-first workflow
+
+1. Main opens a native source-directory picker. Cancellation leaves state unchanged.
+2. Main opens an archive-parent picker and allocates a new child directory using an opaque ID, without overwriting existing content. Show/confirm the actual destination before starting.
+3. Issue an opaque request/job token bound to the initiating window and approved paths. Renderer cannot substitute arbitrary filesystem paths or executable arguments.
+4. Start one active import for the MVP. Reject duplicate starts explicitly; Python's writer lock remains the authoritative destination lock.
+5. Display an indeterminate running state initially. Register readiness only after Python verifies completion. Store archive identity from the managed manifest, not an MD5 of the source path.
+6. Load a bounded message page from the completed archive and display it using safe DOM text APIs. Do not recreate a whole-history JSON cache.
+
+### IPC and read contract
+
+Proposed narrow preload methods (final names to be agreed before implementation):
+
+- `imports.chooseSource()`, `imports.chooseDestination(sourceToken)`, `imports.start(requestToken)`.
+- `imports.listPending()`, `imports.resume(jobToken)`, `imports.getStatus(jobToken)`.
+- `imports.onUpdate(callback)` returns an unsubscribe function; do not expose raw IPC events. Validate sender window, token ownership, arguments, and payload sizes in main.
+- `archives.list()`, `archives.open(archiveId)`, `archives.messages(archiveId, cursor, limit)`, `archives.locate(archiveId)`, `archives.forget(archiveId)`.
+- `archives.messageBody(archiveId, messageId, bodyCursor)` retrieves full text incrementally under the long-message contract; page and body cursors are not interchangeable.
+- Bind archive IDs to main-owned paths. Do not expose arbitrary JSON, SQLite, or filesystem reads. Opening/reading goes through a read-only Python query command.
+- Query pages using deterministic `(timestamp, id)` ordering, with an explicit null-timestamp position and an opaque cursor. Preserve equal-time messages; never order by timestamp alone. Bound page size and rendered DOM count. Earlier-page navigation must not reset the reader's scroll position.
+- Remove the old broad preload helpers once their callers are migrated. Audit renderer scripts before disabling Node integration and enabling sandboxing/context isolation for the migrated window. Sender names and message bodies must use `textContent`, not HTML interpolation.
+
+### Registration, restart, and compatibility
+
+- Persist a small versioned local registry atomically, separate from archive data: archive ID, destination, optional user label, and last-opened state. Track pending attempts separately before launch so an interrupted app can offer resume.
+- Treat Python journal/manifest as truth; registry status is a hint. Reconcile after app restart and after completion-before-registry-write failures. An incomplete archive must never appear as ready.
+- Keep interrupted attempts discoverable. Resume only the recorded destination/source; do not silently relocate an unfinished archive. Missing source or disconnected drives require a clear recoverable state, not deletion.
+- Opening an existing completed archive uses inspection without automatic full rehash on every UI request; retain explicit integrity verification separately. Large-file inspection is still asynchronous to the renderer.
+- After relocation, use a picker and inspect the selected archive identity before updating its registry path.
+- Preserve existing cache entries without deleting or silently converting them. Mark them as legacy cache entries in the adapter, distinguish missing cache from missing managed archive, and offer explicit reimport into a separate managed destination. Legacy entries are not verified backups.
+- `forget` removes only registry association, never originals, SQLite, or a managed destination. Data deletion requires a separate future design and explicit confirmation.
+
+### Progress, cancellation, and drag/drop
+
+- Add phase-aware, throttled progress from the backend after the first vertical slice: inventory, copy, verification, indexing, finalization. Do not invent percentages for phases without known totals.
+- Add cooperative cancellation at safe checkpoints with persisted state, including chunk-copy and indexing boundaries. Do not label a force-killed process as cleanly cancelled. Define timeout and app-close behavior; retain recoverable data after forced termination. Do not ship a cancel button before this contract exists.
+- Add preload-assisted dropped-file path resolution appropriate to the installed Electron version, and main-process directory validation. Feed the same source approval/destination workflow as the picker. Do not trust MIME type, renderer `File.path`, or renderer-supplied arbitrary paths.
+- Defer thumbnails, media-to-message matching, search, date navigation, multiple concurrent imports, and visual redesign. Imported media remains preserved even before inline playback is available.
+
+## Approach
+
+Use the existing managed Python service as the single data authority, a small main-process process/registry adapter, and a narrow preload API. Deliver incremental end-to-end slices instead of implementing a new general-purpose backend server.
+
+## Why this approach
+
+It reuses tested copy/recovery behavior and Python's built-in SQLite support, keeps private data local, avoids duplicating database rules in JavaScript, and prevents the renderer from gaining arbitrary filesystem access. Picker-first delivery separates import correctness from drag/drop mechanics. Paged reads avoid returning to a full-history cache for very large archives.
+
+## Alternatives considered
+
+1. Reuse `indexArchive` and only repair folder dropping: simpler initially, but leaves originals unpreserved, CSV unsupported in that route, no destination choice, and no managed recovery.
+2. Add Node SQLite access and write the import flow in Electron: adds a second data implementation and possibly native packaging dependencies; Python already owns schema and verification.
+3. Run a localhost HTTP server: unnecessary port/lifecycle/security surface for a single local desktop client. A persistent Python worker can be reconsidered if measured process startup overhead warrants it.
+4. Build drag/drop, cancellation, media playback, and search together: broadens risk and makes failures harder to isolate. Use explicit milestones instead.
+5. Return every message body without a size limit, or fail an entire page because one body is large: rejected because either approach makes normal navigation fragile. Explicit previews and separate chunked reads preserve content and bound routine responses at the cost of an additional read contract and view.
+
+## Decision log
+
+- Date: 2026-12-17
+- Decision: Document from `origin/main` on `docs/electron-import-plan`; implementation is blocked on backend dependency integration and Windows CI diagnosis.
+- Reason: Main lacks the managed backend, and the portability matrix is not green.
+- Tradeoff: The plan can be reviewed now, but is not authorization to skip backend validation.
+
+- Date: 2026-12-17
+- Decision: Python owns managed archives and read queries; Electron uses a versioned subprocess protocol with scoped IPC.
+- Reason: Reuse safety guarantees and avoid a server or duplicate database logic.
+- Tradeoff: Runtime packaging and process protocol tests become necessary.
+
+- Date: 2026-12-17
+- Decision: Resume planning from merged main `83a56f9`; split the backend bridge/read contract from UI wiring.
+- Reason: Fix commit cfa3a9d passed the full platform matrix and PR #5 brings the dependencies onto main. A small first slice lets process and paging behavior be tested independently of dialogs/DOM.
+- Tradeoff: The first implementation milestone has no new visible UI. Release runtime packaging, progress and cancellation remain explicit later work.
+
+- Date: 2026-12-17
+- Decision: Separate bounded list previews from on-demand full-body chunks: 100/500 messages, 1 MiB serialized page, 16 KiB preview text, 64 KiB body-chunk text.
+- Reason: A single large message must not stall ordinary navigation or require dropping original content. Explicit truncation metadata prevents a preview being mistaken for the full message.
+- Tradeoff: Adds a body-specific cursor and incremental full-text view. Limits are initial tuning values; serialized escaping overhead and bounded backend reads require dedicated tests.
+
+## Expected files to change during implementation
+
+- `src/electron/main.js`: dialog/IPC wiring, lifecycle, remove the legacy importer from the new import path.
+- `src/electron/archiveService.js` (proposed): process/runtime adapter and protocol validation.
+- `src/electron/archiveRegistry.js` (proposed): atomic versioned registrations and pending attempts.
+- `src/electron/preload.js`: scoped methods, subscriptions, dropped-file helper; remove arbitrary reads.
+- `src/renderer/handleArchive.js`, `index.html`, and existing styles as needed: bounded reader, import states, safe rendering, resume/locate controls.
+- `src/archive/__main__.py` and small protocol/query modules as needed: machine mode, read-only paging, structured failures; preserve manual CLI compatibility.
+- `src/archive/managed.py` and `copying.py`: progress/cooperative cancellation in a later slice, not a rewrite of the copy algorithm.
+- New focused JS adapter/registry/IPC tests and Python protocol/query tests; existing managed/copy tests for cancellation and interruption cases.
+- `package.json`, CI workflow, README, and AGENTS.md: test commands, runtime requirements, current architecture and removal of stale no-tests/cache-only guidance.
+- This plan: implementation log and checked milestones. No private fixtures or generated archive files.
+
+## Implementation steps
+
+- [x] Inspect CI result and Electron/backend boundaries; record evidence and limitations.
+- [x] Write this plan before implementation.
+- [x] Obtain Windows tracebacks, fix separately, and confirm backend CI passes.
+- [x] Integrate backend dependencies into the implementation base through reviewed branches.
+- [ ] Specify/test machine protocol, runtime discovery, and bounded read-only message query.
+- [ ] Implement picker-first import, completion inspection, registration, and bounded initial reader.
+- [ ] Add pending-attempt reconciliation, resume, relocation, and non-destructive legacy handling.
+- [ ] Add backend progress/cooperative cancellation and app-close behavior.
+- [ ] Add validated drag/drop through the shared import route.
+- [ ] Complete synthetic desktop smoke tests, update documentation, and record actual platform results.
+
+## Verification plan
+
+- Python: existing parser/archive regression suite plus machine protocol, readonly paging, identical timestamps/null timestamps, cursor bounds, unsupported schema, corrupt/incomplete archives, and structured failures. Test count and byte boundaries, actual JSON escaping/envelope overhead, previews with correct byte lengths/truncation flags, and byte-limited pages without skipped/duplicated messages. Reassemble body chunks and compare exactly with stored Korean, emoji, combining sequences and multiline text; reject swapped archive/message/page/body cursors. Include a single body far larger than a page, control-character-heavy text, oversized metadata, and bounded backend memory checks.
+- JavaScript: use a lightweight built-in test runner where suitable; fake spawn/dialog/IPC for no-shell arguments, missing runtime, malformed/oversized output, nonzero exit, completion validation, duplicate starts, forged tokens, subscription cleanup, and atomic registry failures.
+- Recovery: terminate during copy, indexing, manifest publication, and registry registration; restart and verify safe resume/no duplicate indexing/no false ready status.
+- Synthetic desktop smoke test: select source/destination, cancel each dialog, import TXT and CSV with media files, open messages, restart, disconnect/reconnect destination, resume, relocate a completed archive, and forget without deleting data.
+- Security: hostile sender/message strings render as text; renderer cannot read arbitrary files or invoke arbitrary commands. Validate sandboxed preload and invalid IPC senders.
+- Scale: use generated large message fixtures to check bounded responses/DOM, responsive UI, and earlier-page scroll preservation. Verify entire-message viewing loads on demand, closing stops further loads, and already loaded chunks do not grow memory/DOM without bound. Avoid private exports and do not claim 20 GB performance without measurement.
+- Platform: run Python and JS tests in CI on macOS/Windows/Linux, and desktop smoke tests where available. Record real exFAT results separately. A green runner is not proof of removable-drive power-loss safety.
+- Planning task only: check Markdown/diff and confirm no source files changed; no implementation or GUI test is claimed here.
+
+## Open questions
+
+- Exact serialized body-response/envelope caps and cursor encoding must be specified before protocol implementation, accounting for JSON escaping of the agreed 64 KiB text chunks. The preview/body separation and initial text/page limits are decided above.
+- Which runtime packaging strategy will be used for standalone distribution? Resolve before release, while keeping development runtime selection explicit.
+- What should the default archive parent be, and should labels be user-entered? Never require a private chat title in a stored folder name.
+- The current user identity cannot be inferred safely from export text alone; replace the hardcoded sender with neutral rendering or explicit user selection.
+- Exact progress/cancellation checkpoint semantics need a separate small contract before implementing controls.
+- Network shares, removable-volume identity and Windows long paths remain outside verified support; surface limitations rather than silently promise them.
+
+## Risks / follow-ups
+
+Subprocess startup and read-only archive inspection may be expensive at scale; measure before introducing a persistent worker. Managed indexing still has memory costs that paging alone does not solve. Runtime distribution, unknown-format outcomes, unsupported archives, interrupted registry writes, and disconnected drives require explicit user-facing states. Media preservation does not imply media matching or playback is finished.
+
+## Changes made
+
+Only this planning document was added. Backend fixes, Electron code, schema, and private user data are unchanged.
+
+## Implementation log
+
+- 2026-12-17: Inspected current Electron sources and managed backend branch; fetched remote refs and checked the public Actions API. Documented four passing jobs, two failing Windows jobs, the 403 log-access limitation, and implementation prerequisites. Created a documentation-only branch from `origin/main`.
+- 2026-12-17: Confirmed PR #5 merge at origin/main 83a56f9 and ancestry of fix cfa3a9d. Returned to docs/electron-import-plan and fast-forwarded it to main while preserving this untracked document. Recorded successful fix-commit CI and narrowed the first milestone. No implementation changes made.
+- 2026-12-17: Recorded the user-approved long-message policy, independent cursors, explicit preview metadata, UTF-8-safe chunking, serialized page budget and bounded full-text display. Added boundary/reassembly verification and replaced the resolved oversized-message question with remaining wire-format details. Documentation only.
