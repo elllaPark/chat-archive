@@ -23,3 +23,8 @@ jobs:
           python-version: ${{ matrix.python }}
       - name: Run parser and archive tests
         run: python -m unittest discover -v
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+      - name: Run main-process adapter tests
+        run: npm test
