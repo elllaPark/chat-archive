@@ -162,6 +162,120 @@ Known technical issues:
 - Media messages such as `Photo` and `Video` are not linked to actual files yet.
 - Blank lines inside mobile `.txt` multiline messages are not preserved yet.
 
+## Safe Import Journal (In Progress)
+
+`src/archive/database.py` adds a durable import journal to an existing version 1
+archive database. `ImportJournal(connection)` migrates it to database version 3
+without rewriting legacy import rows. Use a dedicated SQLite connection because
+journal operations commit each checkpoint independently.
+
+Jobs track running/paused/failed/completed states; files track
+pending/copying/verified/failed states. Verified file records require equal sizes
+and matching SHA-256 evidence. The journal stores checkpoints; `copy_import`
+performs file copying and hashing. Electron integration is still pending.
+
+Run parser, importer, and journal tests with `python3 -m unittest discover`.
+
+`archive.build_inventory(source, destination)` performs read-only discovery,
+classifies transcript samples, checks overlapping paths and available capacity,
+and returns file snapshots and warnings. `archive.prepare_import(journal, job_id,
+source, destination)` also registers the full inventory atomically in an existing
+journal. Neither API copies files or creates the destination folder. The default
+space reserve is 64 MiB and can be overridden with `reserve_bytes`.
+
+`archive.copy_import(journal, job_id)` copies a prepared inventory, verifies
+SHA-256 and size, and checkpoints each verified file. Re-running it rechecks
+completed files and retries interrupted files. Different existing bytes are
+never overwritten. The storage adapter uses native locks and no-replace
+publication without requiring hard links. Copy success leaves the job running until the
+manifest/finalization step described below. Electron integration is still pending.
+
+## Managed Archive Import
+
+From the repository root, import an export folder into a separate archive folder:
+
+```bash
+PYTHONPATH=src python3 -m archive import /path/to/export /path/to/archive
+```
+
+This creates `archive.sqlite`, preserves transcript and attachment files under
+`originals/`, parses verified transcript copies, and writes `manifest.json` before
+marking the import completed. The whole process holds one destination writer lock.
+The destination must be new/empty or an archive previously created by this command.
+Existing source-only databases are rejected rather than automatically replaced.
+
+Retry an interrupted import using its recorded source folder:
+
+```bash
+PYTHONPATH=src python3 -m archive resume /path/to/archive
+```
+
+Copies are reverified, and a committed index is reused without inserting duplicate
+messages. A recognized transcript that fails parsing blocks completion while
+retaining verified originals. Unsupported text is preserved with warnings;
+partial parser results retain system messages and missing-field information.
+
+Reopen a completed archive without the original export folder, including after
+moving the complete archive directory:
+
+```bash
+PYTHONPATH=src python3 -m archive inspect /path/to/archive --verify-files
+```
+
+Inspection opens SQLite read-only and requires both a completed job and a matching
+manifest. `--verify-files` checks full SHA-256 hashes; without it, inspection checks
+stored file existence and sizes. The Python equivalents are
+`archive.import_managed_archive(source, destination)` and
+`archive.inspect_archive(destination, verify_files=True)`.
+
+SQLite v3 persists managed archive identity, the original inventory and warnings,
+and the index checkpoint. Stored message/asset file references are relative to the
+archive. Multi-file local message IDs are namespaced while raw text and parser
+metadata are retained. Media-to-message matching, thumbnail generation, UI wiring,
+and application bundling are still pending.
+
+## Portable Storage
+
+`src/archive/filesystem.py` separates OS-specific locking and file publication:
+
+- Windows uses a nonblocking msvcrt byte-range lock and non-replacing rename.
+- macOS/Linux use flock and native exclusive rename when supported.
+- Volumes that reject exclusive rename use an O_EXCL-created destination plus a
+  retained verified payload and ownership journal. Incomplete files never count
+  as verified; restart extends only an owned, matching prefix, then hashes again.
+- Unrelated existing files are preserved. A conflict, missing ownership evidence,
+  or changed partial file stops recovery instead of guessing what to overwrite.
+- Marked copy staging is cleaned on retry; unowned legacy temporaries and unknown
+  entries are retained. Recovery control directories live outside `originals/`.
+
+The selected volume is probed before importing. File fsync and hash verification
+remain required. If directory syncing is unavailable, the manifest records
+`directory_sync_unavailable_power_loss_durability_limited`; this explicitly limits
+power-loss durability rather than guaranteeing persistence on every device.
+
+New inventories encode Windows-invalid names (for example `15:10.txt` becomes
+`15%3A10.txt`) and disambiguate case/Unicode collisions deterministically. Original
+names/paths remain in SQLite; transcript extensions are preserved for detection.
+Existing archived paths are not rewritten automatically. Older archives with
+incompatible filenames may need reimporting before moving to Windows/exFAT.
+
+PowerShell can run the CLI with:
+
+```powershell
+$env:PYTHONPATH = "src"
+python -m archive import "C:/Exports/Chat" "D:/ChatArchive"
+```
+
+Validation status: the macOS suite passes, including simulated unavailable rename,
+copy/process interruption, DB/manifest recovery, and Windows adapter dispatch.
+`.github/workflows/archive-tests.yml` adds native Windows/macOS/Linux runs on
+Python 3.12/3.13, but those remote jobs have not run as part of this local task.
+Actual exFAT disk-image creation was blocked by host permissions, so real exFAT
+and native Windows validation remain outstanding. An extremely narrow fallback
+crash between exclusive destination creation and ownership checkpointing retains
+the conflict for manual resolution. Network shares, volume identity checks,
+path-length handling and sudden power-loss testing remain follow-up work.
+
 ## License
 
 ISC
