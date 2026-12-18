@@ -29,12 +29,11 @@ class CopyTests(unittest.TestCase):
         (self.source / 'empty.bin').write_bytes(b'')
         self.dbpath = root / 'journal.sqlite'
         self.connection = sqlite3.connect(self.dbpath)
+        # Cleanups also run when setUp fails, before the temporary folder cleanup.
+        self.addCleanup(self.connection.close)
         self.connection.executescript(SCHEMA_SQL)
         self.journal = ImportJournal(self.connection)
         prepare_import(self.journal, 'job', self.source, self.destination, reserve_bytes=0)
-
-    def tearDown(self):
-        self.connection.close()
 
     @property
     def target(self):
@@ -42,6 +41,16 @@ class CopyTests(unittest.TestCase):
 
     def states(self):
         return [row[0] for row in self.connection.execute('SELECT state FROM import_files ORDER BY id')]
+
+    def test_setup_failure_closes_database_before_temp_cleanup(self):
+        case = CopyTests('test_verified_copy_and_recheck_preserve_bytes')
+        result = unittest.TestResult()
+        with patch(__name__ + '.prepare_import', side_effect=RuntimeError('setup interrupted')):
+            case.run(result)
+        self.assertEqual(len(result.errors), 1)
+        self.assertIn('setup interrupted', result.errors[0][1])
+        with self.assertRaises(sqlite3.ProgrammingError):
+            case.connection.execute('SELECT 1')
 
     def test_verified_copy_and_recheck_preserve_bytes(self):
         self.assertEqual(copy_import(self.journal, 'job', chunk_bytes=13), 2)
@@ -81,6 +90,7 @@ class CopyTests(unittest.TestCase):
         self.assertFalse(list(self.destination.rglob('*.part')))
         self.connection.close()
         self.connection = sqlite3.connect(self.dbpath)
+        self.addCleanup(self.connection.close)
         self.journal = ImportJournal(self.connection)
         self.assertEqual(copy_import(self.journal, 'job'), 2)
 
