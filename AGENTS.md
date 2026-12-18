@@ -58,11 +58,14 @@ Run the parser manually:
 python3 src/parser/main.py <input.txt> <output.json>
 ```
 
-There is currently no real automated test suite. `npm test` is only a placeholder.
+Run Python parser/archive/protocol tests with `python3 -m unittest discover`.
+Run main-process Python adapter tests with `npm test` (Node 20+, Python 3.12+).
+`CHAT_ARCHIVE_PYTHON` may specify a trusted development Python executable.
+Do not claim Windows/exFAT verification from host-only tests; report actual CI/device results.
 
 ## App Flow
 
-Archive import flow:
+Legacy renderer import flow (not yet migrated to managed storage):
 
 1. Renderer calls `window.archivesAPI.add()` or `window.archivesAPI.addByPath(path)`.
 2. `src/electron/main.js` receives the request through IPC.
@@ -81,6 +84,15 @@ python3 src/parser/main.py input.txt output.json
 ```
 
 7. Renderer reads the cached JSON and displays messages as chat bubbles.
+
+The managed Python backend under `src/archive/` separately preserves verified
+originals and a SQLite index. `src/electron/archiveService.js` is a main-only
+subprocess adapter for import/resume/inspect and bounded message/body queries.
+It is not connected to IPC or the renderer yet. Keep manual CLI compatibility;
+`python3 -m archive --machine ...` opts into protocol v1 (set PYTHONPATH=src).
+See `docs/plans/electron-import-integration.md` for protocol limits and milestones.
+Never expose executable settings, arbitrary paths, SQL, or the adapter itself to
+renderer code. Cursors are validated positions, not filesystem authorization.
 
 ## Data Model
 
@@ -165,9 +177,9 @@ Ignored/generated items include:
 - `src/electron/main.js` should use `archiveId` consistently; avoid `archiveID`.
 - `src/electron/main.js` currently scans only direct child `.txt` files in a selected folder.
 - Media files are not yet linked to `"Photo"` or `"Video"` messages.
-- Multiline chat messages may not be fully preserved.
+- The legacy UI and managed storage are not yet connected; picker/registration/reader migration is pending.
 - Search UI exists visually but is not a complete search feature yet.
-- There is no test suite yet.
+- Automated Python and adapter tests exist; native GUI workflows still need separate verification.
 
 ## Verification Checklist
 

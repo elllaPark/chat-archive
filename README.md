@@ -16,6 +16,8 @@ Working pieces:
 - Python parser for KakaoTalk `.txt` exports
 - Local cache of parsed messages under Electron `userData`
 - Basic time-of-day and season metadata on parsed messages
+- Managed SQLite storage and bounded Python/main-process bridge (not yet wired to the UI)
+- Automated Python regression and Node adapter tests
 
 Not finished yet:
 
@@ -23,7 +25,6 @@ Not finished yet:
 - Photo/video file matching and rendering
 - Full search
 - Analysis dashboard
-- Automated tests
 
 ## Project Structure
 
@@ -279,3 +280,52 @@ path-length handling and sudden power-loss testing remain follow-up work.
 ## License
 
 ISC
+## Electron Backend Bridge (Development)
+
+The main-process adapter in `src/electron/archiveService.js` now launches the
+managed Python backend without a shell. It is not wired to the existing UI or
+preload APIs yet; the app still uses its legacy cache importer.
+
+Use Python 3.12+ and Node 20+. `CHAT_ARCHIVE_PYTHON` can select a trusted Python
+executable (one executable path, not a shell command). Defaults are `python3` on
+macOS/Linux and `python` on Windows. The adapter sets its own working directory,
+module path and UTF-8 environment and checks the runtime before archive work.
+Bundled Python/release packaging is still pending; this is a development setup.
+
+```bash
+python3 -m unittest discover
+npm test
+PYTHONPATH=src python3 -m archive --machine runtime
+PYTHONPATH=src python3 -m archive --machine messages /absolute/archive --limit 100
+PYTHONPATH=src python3 -m archive --machine body /absolute/archive 1
+```
+
+On PowerShell, set `$env:PYTHONPATH = "src"` and use `python` instead of the
+inline POSIX environment assignment. Existing manual import/resume/inspect CLI
+commands retain their default output. Machine mode must precede the subcommand.
+
+Protocol v1 returns one UTF-8 JSON line with `protocolVersion`, `command`,
+`status`, and `result` or a sanitized `error.code`. Errors exit nonzero; private
+paths, tracebacks and parser diagnostics are not forwarded by the adapter.
+Import/resume responses are independently inspected before adapter success.
+Read requests have a 30-second timeout; long imports are not artificially timed
+out. Cooperative cancellation, progress and app-close behavior are later work.
+
+Message pages default to 100 records (maximum 500) and at most 1 MiB including
+the serialized envelope/newline. Bodies in a page are previews of up to 16 KiB
+UTF-8 bytes, with `contentTruncated` and full `contentByteLength`. Original text
+is unchanged in SQLite and the copied export. Full bodies are retrieved on
+demand in up to 64 KiB UTF-8-safe chunks; escaped JSON body responses are capped
+at 512 KiB. Use `--cursor` with the returned `nextCursor` to continue either
+query. Page/body cursors are separate, archive-bound positions, not permissions.
+Messages sort by timestamp then database ID, with missing timestamps last.
+Raw parser metadata is intentionally excluded; oversized scalar metadata fails
+explicitly instead of silently dropping a message. Body reads use readonly
+SQLite blob handles to avoid loading a whole long message into Python memory.
+
+The adapter must only be called by trusted main-process code with approved
+absolute paths. It does not authorize renderer-supplied paths. File registration,
+bounded DOM rendering and the entire-message view remain future UI work.
+Queries still run the existing archive inspection, whose inventory/manifest
+memory and I/O costs are not eliminated by paged message reads. No measured
+20 GB performance or new native Windows/exFAT validation is claimed here.

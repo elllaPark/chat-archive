@@ -175,7 +175,7 @@ It reuses tested copy/recovery behavior and Python's built-in SQLite support, ke
 - [x] Write this plan before implementation.
 - [x] Obtain Windows tracebacks, fix separately, and confirm backend CI passes.
 - [x] Integrate backend dependencies into the implementation base through reviewed branches.
-- [ ] Specify/test machine protocol, runtime discovery, and bounded read-only message query.
+- [x] Specify/test machine protocol, runtime discovery, and bounded read-only message query (local verification; new CI pending push).
 - [ ] Implement picker-first import, completion inspection, registration, and bounded initial reader.
 - [ ] Add pending-attempt reconciliation, resume, relocation, and non-destructive legacy handling.
 - [ ] Add backend progress/cooperative cancellation and app-close behavior.
@@ -195,7 +195,7 @@ It reuses tested copy/recovery behavior and Python's built-in SQLite support, ke
 
 ## Open questions
 
-- Exact serialized body-response/envelope caps and cursor encoding must be specified before protocol implementation, accounting for JSON escaping of the agreed 64 KiB text chunks. The preview/body separation and initial text/page limits are decided above.
+- Initial wire limits/cursor encoding are implemented in the backend bridge slice below. Should measurements change the initial page/chunk/time limits? Do not treat synthetic fixtures as proof of 20 GB performance.
 - Which runtime packaging strategy will be used for standalone distribution? Resolve before release, while keeping development runtime selection explicit.
 - What should the default archive parent be, and should labels be user-entered? Never require a private chat title in a stored folder name.
 - The current user identity cannot be inferred safely from export text alone; replace the hardcoded sender with neutral rendering or explicit user selection.
@@ -208,9 +208,42 @@ Subprocess startup and read-only archive inspection may be expensive at scale; m
 
 ## Changes made
 
-Only this planning document was added. Backend fixes, Electron code, schema, and private user data are unchanged.
+The initial planning task added only this document. The backend bridge slice now
+adds `src/archive/protocol.py` (versioned envelopes and byte caps),
+`src/archive/queries.py` (read-only keyset pages and bounded full-body chunks),
+and `src/electron/archiveService.js` (trusted runtime discovery, no-shell spawn,
+bounded response validation, independent post-import inspection).
+`src/archive/__main__.py` exposes opt-in machine commands without changing
+existing manual command output. `tests/test_archive_queries.py` and
+`tests/electron/archiveService.test.js` cover query/protocol/adapter behavior.
+`package.json` runs Node tests, the CI workflow adds the Node runner, and README
+and AGENTS.md describe the current boundary and commands. This plan records the
+contract and results. No schema, renderer, preload, main.js or private-data changes.
+
+## Verification
+
+- `python3 -m unittest discover`: 98 tests, 97 passed, 1 skipped because the host filesystem cannot create case-distinct filenames.
+- `npm test`: 10 Node tests passed, including actual Python import/inspect/page/body/resume subprocess round trips and long Unicode body reassembly.
+- Query cases: count/serialized-byte boundaries, escaped control characters/NUL, exact preview cutoff, equal/null timestamps, empty archives/bodies, invalid/cross-kind/cross-message cursors, metadata limits, incomplete/corrupt/future-schema rejection, unchanged archive bytes.
+- An 8 MiB synthetic body test verifies peak traced Python allocation stays below 2 MiB for page/body reads. This is not a bound on SQLite native allocations, existing archive inspection, or the import parser's memory.
+- Adapter cases: missing/incompatible runtime, safe retries, malformed/missing/duplicate/truncated/invalid-UTF-8 responses, wrong versions/commands/status/identity, extra fields, oversized stdout/stderr, timeout termination, shared runtime probes and no-shell arguments.
+- `git diff --check` passed. No GUI verification is claimed: no UI or IPC was wired. Remote Windows/macOS/Linux execution requires a later authorized commit/push; real exFAT remains unverified.
 
 ## Implementation log
+
+### Backend bridge slice contract
+
+- Branch: feature/electron-archive-bridge, based on merged main 5f6094c.
+- Protocol v1: opt-in `--machine` before command; one newline-terminated UTF-8 JSON response with protocolVersion, command, status and result/error. Commands: runtime, import, resume, inspect, messages, body. No progress or renderer exposure in this slice. Python >=3.12 is the tested development runtime; executable selection is trusted main-process configuration, never renderer input.
+- Response limits include the envelope and newline: 1 MiB for messages/general responses, 512 KiB for body (covers 6x JSON escaping of 64 KiB text). The adapter caps stderr at 16 KiB without forwarding its private content, rejects malformed/duplicate/missing/contradictory responses and validates command-specific result fields. Read/runtime requests have bounded timeouts; imports have no artificial short timeout and remain a later cancellation milestone.
+- Cursors are canonical base64url JSON, maximum 2 KiB, version/kind/archive/index identity bound. Page cursor stores the last database message ID; retrieve and validate its timestamp inside a read-only snapshot, then use timestamp/null/ID keyset ordering. Body cursor adds message ID and UTF-8 byte offset; validate range and code-point boundary. Cursors are validated positions, not authorization tokens; main owns allowed paths and IDs.
+- Use readonly SQLite blob handles to read bounded UTF-8 body prefixes/chunks and bounded scalar metadata without selecting whole message bodies or raw metadata JSON. Preserve embedded NUL and multiline text. Inspect completed archive before queries and check identity again in the query transaction. Existing inspection's inventory/manifest memory cost is not solved by this slice.
+- Keep list metadata bounded (sender 4 KiB, timestamp 128 bytes, type 64 bytes). Fail explicitly on oversized/non-text metadata. Read one candidate at a time; page cursor advances only for appended messages. Empty archives return an empty terminal page. Payload text is decoded strictly at complete code-point boundaries.
+- Expected changes: protocol.py, queries.py, archive/__main__.py, electron/archiveService.js, focused Python and JS tests, package.json test command, CI Node test step, README and AGENTS.md accuracy updates, this log. No schema changes or UI wiring.
+- Alternatives: full SELECT bodies then truncate wastes backend memory; Node SQLite duplicates the data layer; HTTP server adds lifecycle surface. The existing Python subprocess boundary stays in place.
+- Verification: existing CLI compatibility/regressions; actual synthetic import/inspect/page/body subprocess round trips; equal/null timestamps, escaping/byte caps, cursor misuse, read-only byte preservation, oversized metadata and bounded body reads; mocked adapter stream/lifecycle failures. Windows/macOS/Linux CI pending a later authorized push.
+- Implementation: added the listed modules/tests and kept the default manual CLI output. During validation, tightened Node cursor syntax checks, strict envelope/result schemas and independent import/resume inspection. Used an explicit Node test filename so the command does not depend on shell glob expansion on Windows.
+- Completed locally: protocol/runtime/query milestone only. Picker, registration, restart UI, DOM/windowed full-text view, cooperative progress/cancel and release runtime packaging remain unchecked milestones. No commit or push performed.
 
 - 2026-12-17: Inspected current Electron sources and managed backend branch; fetched remote refs and checked the public Actions API. Documented four passing jobs, two failing Windows jobs, the 403 log-access limitation, and implementation prerequisites. Created a documentation-only branch from `origin/main`.
 - 2026-12-17: Confirmed PR #5 merge at origin/main 83a56f9 and ancestry of fix cfa3a9d. Returned to docs/electron-import-plan and fast-forwarded it to main while preserving this untracked document. Recorded successful fix-commit CI and narrowed the first milestone. No implementation changes made.
