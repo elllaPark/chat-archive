@@ -1,73 +1,41 @@
 <!DOCTYPE html>
-<html>
-    <head>
-        <meta charset='UTF-8' />
-        <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-        <meta http-equiv="Content-Security-Policy" content="script-src 'self'" />
-        <link rel="stylesheet" href="./style.css">
-        <link rel="stylesheet" href="./chat.css">
-        <title>Chat archive</title>
-    </head>
-    <body>
-        <div class="body-left">
-            <button class="add-file" type="button" id="filePick"></button>
-            <!--input type="file" class="visually-hidden" id="file"/>
-            <label for="file" class="add-file"></label-->
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self'; connect-src 'none'; object-src 'none'; base-uri 'none'">
+    <link rel="stylesheet" href="./style.css">
+    <link rel="stylesheet" href="./chat.css">
+    <title>Chat archive</title>
+</head>
+<body>
+    <aside class="body-left" aria-label="Archives">
+        <div class="sidebar-heading"><h1>Archives</h1><button class="icon add-file" id="filePick" title="Import archive" aria-label="Import archive"></button></div>
+        <nav id="archiveList" aria-label="Saved archives"></nav>
+        <div id="pendingList" aria-label="Incomplete imports"></div>
+    </aside>
+    <main class="body-right">
+        <header><h2 id="archiveTitle">Chat</h2><button class="icon forget" id="forgetArchive" title="Forget archive" aria-label="Forget archive" disabled></button></header>
+        <div class="status-band"><span id="activity" class="activity" hidden></span><p id="status" role="status" aria-live="polite">No archive selected</p></div>
+        <section class="chat-box" aria-label="Chat messages" aria-busy="false"></section>
+        <footer class="pagination" aria-label="Message pages">
+            <button id="firstPage" class="command" disabled>First</button>
+            <button id="previousPage" class="icon arrow-up" title="Previous page" aria-label="Previous page" disabled></button>
+            <span id="pageLabel">0 messages</span>
+            <button id="nextPage" class="icon arrow-down" title="Next page" aria-label="Next page" disabled></button>
+        </footer>
+    </main>
+    <dialog id="bodyDialog" aria-labelledby="bodyTitle">
+        <div class="dialog-header"><h2 id="bodyTitle">Message</h2><button class="icon close" id="closeBody" title="Close message" aria-label="Close message"></button></div>
+        <p id="bodyStatus" role="status"></p>
+        <pre id="bodyText"></pre>
+        <div class="pagination">
+            <button class="command" id="bodyFirst">First</button>
+            <button class="icon arrow-up" id="bodyPrevious" title="Previous part" aria-label="Previous part"></button>
+            <span id="bodyLabel"></span>
+            <button class="icon arrow-down" id="bodyNext" title="Next part" aria-label="Next part"></button>
         </div>
-        <div class="body-right">
-            <header>
-                <div class="header-left">
-                    <h1 class="header-text">Chat</h1>
-                </div>
-                <div class="header-right">
-                    <button class="setting-button" type="button"></button>
-                    <button class="search-button" type="button" id="search-button"></button>
-                </div>
-            </header>
-            <div class="search-area" id="search-area">
-                <input class="search-input" type="search" placeholder="Search..." size="40" required/>
-                <button class="arrow-up small" type="button"></button>
-                <button class="arrow-down small" type="button"></button>
-                <button class="calendar-search" type="button"></button>
-                <!--button class="close" type="button"></button-->
-            </div>
-        
-            <div class="content">
-                <div class="chatroom-wrapper">
-                    <div class="chat-box">
-                        <div class="message">
-                            <div class="header">
-                                <img src="./img/profile-circle.png">
-                                <span class="username">friend</span>
-                            </div>
-                            <div class="text-wrap">
-                                <p class="text">hi</p>
-                                <span class="timestamp">11:23</span>
-                            </div>
-                        </div>
-                        <div class="message mine">
-                            <div class="header">
-                                <img src="./img/profile-circle.png">
-                                <span class="username">me</span>
-                                
-                            </div>
-                            <div class="text-wrap">
-                                <p class="text">hiii</p>
-                                <span class="timestamp">11:24</span>
-                            </div>
-                        </div>
-                        <div class="date-divider">July 25, 2024</div>
-                    </div>
-                </div>
-            </div>
-        </div>
-        <script src="./dropDownSearch.js"></script>
-        <script src="./handleArchive.js"></script>
-    </body>
-    <!--div class="modal setting">
-        <ul class="setting-ul">
-            <li class="setting-li">Delete chat</li>
-            <li class="setting-li">Setting chat</li>
-        </ul>
-    </div-->
+    </dialog>
+    <script src="./handleArchive.js"></script>
+</body>
 </html>
