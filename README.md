@@ -2,7 +2,7 @@
 
 A local desktop app for archiving exported KakaoTalk chat data.
 
-The goal of this project is to move old KakaoTalk chat history, photos, and videos out of the phone app while keeping the conversation readable in a familiar chatroom-style interface. The current app parses KakaoTalk `.txt` exports into JSON and displays the messages in an Electron UI.
+The goal of this project is to move old KakaoTalk chat history, photos, and videos out of the phone app while keeping the conversation readable in a familiar chatroom-style interface. Python parses TXT/CSV exports into a managed SQLite archive with verified original files; Electron displays bounded chat pages.
 
 ## Current Status
 
@@ -14,9 +14,10 @@ Working pieces:
 - KakaoTalk-style chat UI
 - Native folder picker for adding an archive
 - Python parser for KakaoTalk `.txt` exports
-- Local cache of parsed messages under Electron `userData`
+- Separate archive storage selected through native folder dialogs
 - Basic time-of-day and season metadata on parsed messages
-- Managed SQLite storage and bounded Python/main-process bridge (not yet wired to the UI)
+- Managed SQLite storage connected to the sandboxed chat reader
+- Persistent registration, explicit failed-import retry and non-destructive forget
 - Automated Python regression and Node adapter tests
 
 Not finished yet:
@@ -52,9 +53,9 @@ local-data/        # Ignored local/private imports and generated files
 
 ## Requirements
 
-- Node.js
+- Node.js 20+
 - npm
-- Python 3
+- Python 3.12+ (development runtime; standalone bundling is pending)
 
 ## Setup
 
@@ -150,16 +151,23 @@ The `.gitignore` is set up to keep local/private archive data out of Git.
 
 Archive import flow:
 
-1. The renderer calls `window.archivesAPI.add()` or `window.archivesAPI.addByPath(path)`.
-2. Electron indexes selected `.txt` files.
-3. Electron runs the Python parser.
-4. Parsed messages are merged, sorted, and cached.
-5. The renderer reads the cache and displays chat bubbles.
+1. The renderer calls `window.archivesAPI.add()` without filesystem paths.
+2. Main selects the source and a storage parent, then confirms a separate UUID-named destination.
+3. A pending record is saved before the Python managed importer starts.
+4. Only independently inspected completed archives are registered as ready.
+5. The sandboxed renderer reads one bounded page at a time through archive-ID-based IPC.
+
+The local registry is `<userData>/archive-registry.json`. Original files, SQLite
+and the manifest live in the chosen archive folder. Failed attempts remain in
+the list with Retry; a backend-complete import can be registered on retry after
+a local registry write failure. Restart reopens the latest registered archive
+without its source. Moving incomplete imports is unsupported. Existing
+`config.json` and caches are preserved and listed as reimport-required; they are
+not treated as verified backups. Forget removes only a registration.
 
 Known technical issues:
 
-- Drag-and-drop currently relies on renderer-side file path behavior that may not work in modern Electron.
-- Archive indexing only scans direct child `.txt` files.
+- Drag/drop, relocation, search/date navigation, detailed progress and cooperative cancellation remain pending.
 - Media messages such as `Photo` and `Video` are not linked to actual files yet.
 - Blank lines inside mobile `.txt` multiline messages are not preserved yet.
 
@@ -173,7 +181,7 @@ journal operations commit each checkpoint independently.
 Jobs track running/paused/failed/completed states; files track
 pending/copying/verified/failed states. Verified file records require equal sizes
 and matching SHA-256 evidence. The journal stores checkpoints; `copy_import`
-performs file copying and hashing. Electron integration is still pending.
+performs file copying and hashing. The picker workflow now uses managed import.
 
 Run parser, importer, and journal tests with `python3 -m unittest discover`.
 
@@ -189,7 +197,7 @@ SHA-256 and size, and checkpoints each verified file. Re-running it rechecks
 completed files and retries interrupted files. Different existing bytes are
 never overwritten. The storage adapter uses native locks and no-replace
 publication without requiring hard links. Copy success leaves the job running until the
-manifest/finalization step described below. Electron integration is still pending.
+manifest/finalization step described below. The desktop workflow runs that full managed import path.
 
 ## Managed Archive Import
 
@@ -283,8 +291,10 @@ ISC
 ## Electron Backend Bridge (Development)
 
 The main-process adapter in `src/electron/archiveService.js` now launches the
-managed Python backend without a shell. It is not wired to the existing UI or
-preload APIs yet; the app still uses its legacy cache importer.
+managed Python backend without a shell. Scoped preload/IPC and a main-owned
+registry connect it to the picker and chat reader. Renderer Node integration is
+disabled, sandbox/context isolation are enabled, arbitrary readJson/path IPC is
+removed, and external navigation/window opening is blocked.
 
 Use Python 3.12+ and Node 20+. `CHAT_ARCHIVE_PYTHON` can select a trusted Python
 executable (one executable path, not a shell command). Defaults are `python3` on
@@ -324,8 +334,41 @@ explicitly instead of silently dropping a message. Body reads use readonly
 SQLite blob handles to avoid loading a whole long message into Python memory.
 
 The adapter must only be called by trusted main-process code with approved
-absolute paths. It does not authorize renderer-supplied paths. File registration,
-bounded DOM rendering and the entire-message view remain future UI work.
+absolute paths. It does not authorize renderer-supplied paths. The reader shows
+one 100-message page and one 64 KiB body chunk at a time, with at most 128 prior
+cursors retained and a First action to return to the beginning. Sender/body text
+is inserted as text, not HTML. Long previews are visually capped with explicit
+full-message access. There is no inferred current-user identity or inline media
+playback yet.
 Queries still run the existing archive inspection, whose inventory/manifest
 memory and I/O costs are not eliminated by paged message reads. No measured
 20 GB performance or new native Windows/exFAT validation is claimed here.
+
+## Desktop Verification
+
+```bash
+npm test
+python3 -m unittest discover
+npm run test:desktop
+```
+
+The optional Playwright smoke test launches a real Electron window in a GUI
+session with temporary synthetic exports and userData. Picker/confirmation
+responses are mocked in main; it exercises real preload/IPC, Python import,
+registration, paged chat, full-body chunks, stale-response guards and restart
+without the source. It saves desktop/narrow screenshots to a temporary folder
+(or `CHAT_ARCHIVE_ARTIFACTS`). Native folder-dialog interaction and Windows UI
+must still be checked separately. Personal exports and the real app registry
+are not used. For a manual isolated run, set `CHAT_ARCHIVE_USER_DATA` to a new
+temporary folder before `npm start`.
+
+Normal window/app close is blocked during an active operation; no cancel button
+is provided before cooperative cancellation exists. Forced OS termination is
+not clean cancellation. Atomic registry replacement does not promise full
+power-loss durability on every volume.
+
+Dependency audit on 2026-12-21 reports four vulnerable packages (three high,
+one moderate) in the existing Electron/download dependency tree. No broad
+runtime upgrade was made in this UI task; dependency remediation is required
+before release. Local-only navigation and sandboxing do not replace updating
+the runtime.

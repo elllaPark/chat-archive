@@ -176,7 +176,7 @@ It reuses tested copy/recovery behavior and Python's built-in SQLite support, ke
 - [x] Obtain Windows tracebacks, fix separately, and confirm backend CI passes.
 - [x] Integrate backend dependencies into the implementation base through reviewed branches.
 - [x] Specify/test machine protocol, runtime discovery, and bounded read-only message query (local verification; new CI pending push).
-- [ ] Implement picker-first import, completion inspection, registration, and bounded initial reader.
+- [x] Implement picker-first import, completion inspection, registration, and bounded initial reader (local native smoke test with mocked picker responses).
 - [ ] Add pending-attempt reconciliation, resume, relocation, and non-destructive legacy handling.
 - [ ] Add backend progress/cooperative cancellation and app-close behavior.
 - [ ] Add validated drag/drop through the shared import route.
@@ -230,6 +230,39 @@ contract and results. No schema, renderer, preload, main.js or private-data chan
 - `git diff --check` passed. No GUI verification is claimed: no UI or IPC was wired. Remote Windows/macOS/Linux execution requires a later authorized commit/push; real exFAT remains unverified.
 
 ## Implementation log
+
+### Picker-to-reader slice (2026-12-18)
+
+- 2026-12-21 continuation: normalize synthetic test roots with realpath to match the controller's canonical folder paths (rather than weaken its containment check). Re-run Node/Python suites and isolated native Electron smoke tests; fix integration defects revealed by those tests, inspect desktop/narrow screenshots, and update README/AGENTS and this log. No private exports, archive deletion, commit or push is authorized in this continuation.
+
+- Goal: connect native source/destination selection to managed import, persistent registration and bounded chat reading on feature/electron-import-ui, based on merged main ec57c2f. No media matching, search, drag/drop, cooperative cancellation or packaging work.
+- Plan: introduce a small atomic main-owned registry and testable import controller; replace legacy IPC/preload filesystem exposure; connect the existing chat layout to paged reads and an on-demand bounded body viewer; test synthetic workflows and desktop rendering.
+- Approach: one no-path-argument `archives.add()` orchestrates source picker, parent picker and native confirmation in main. Source/destination never come from renderer arguments; this replaces the proposed multi-token picker API with an equivalent narrower boundary. One application-wide operation includes dialogs and import. Persist a pending attempt before spawning; promote only after independent inspection and atomic registration. A registry failure after backend completion preserves the pending record for retry.
+- Why: reuses the tested backend, keeps path authorization out of the renderer, and preserves existing private caches/config without destructive conversion. No server or whole-history JSON cache.
+- Alternatives: renderer-provided folder paths and arbitrary readJson were rejected for security; loading legacy caches into the new reader was deferred to avoid claiming they are verified backups; storing registration inside the source folder would break independent archives.
+- Registry: separate versioned userData/archive-registry.json, atomic temp+fsync+rename; malformed files fail closed, never reset silently. Store managed identity/destination/counts and minimal pending records with opaque IDs. Preserve legacy config.json/cache untouched and show legacy entries as reimport-required. Forget removes only registry association. Pending imports remain visible; add explicit retry using the recorded destination/source, without moving unfinished data. Relocation and deeper startup reconciliation remain a later milestone.
+- IPC: sender must be the current window main frame at the exact local index URL. Validate IDs/cursors/message IDs; resolve managed paths only from registry. Safe result envelopes never forward Python stderr or stack traces. One fixed import-status event with unsubscribe; status/list methods recover UI state after reload. Disable Node integration, enable sandbox/context isolation, block external navigation/window opening.
+- Reader: replace each bounded 100-message page rather than append an entire history. Previous/next navigation uses page-start cursors with a bounded cursor history. Keep scroll offsets for retained pages. Stale async results cannot replace a newer archive/page. Sender/body text uses textContent; unknown timestamps stay neutral, no hardcoded current sender. Long-body dialog displays one 64 KiB chunk at a time with bounded previous/next history; closing or changing archives invalidates pending responses. Re-fetching chunks is preferred over unbounded text accumulation.
+- Lifecycle: no cancel control before cooperative backend support. While an import is active, prevent normal window/app close with a clear message rather than orphan a subprocess. OS force termination remains recoverable via persisted pending records, not a clean cancellation guarantee.
+- Expected files: electron/main.js, preload.js, new archiveRegistry.js and archiveController.js; renderer/index.html, handleArchive.js, style.css, chat.css; focused Node controller/registry/preload/renderer tests and desktop smoke test support; package test scripts/lockfile only if dependencies require it; README/AGENTS and this plan. Existing adapter/query schema unchanged unless integration exposes a necessary defect.
+- Verification: synthetic picker cancellation/confirmation, overlap, duplicate start, subprocess failure, save failure/retry, restart, identity mismatch, forget preservation, hostile IPC and text, late response isolation, bounded pages/body chunks. Run Python regressions and Node tests. Install the pinned Electron runtime if missing and use an isolated temporary userData, never personal archives/config. Record native dialog versus mocked-dialog coverage honestly and inspect desktop/narrow screenshots.
+- Open questions: UI labels default to the source basename locally (not public logs or folder names); managed stored folder names use UUIDs. No current-user inference or media playback yet. Legacy viewing/relocation beyond explicit reimport remains follow-up work.
+
+- [x] Add registry/controller and workflow tests.
+- [x] Replace IPC/preload and connect bounded renderer.
+- [x] Verify tests, desktop/narrow views, and document limitations locally.
+
+#### Picker-to-reader verification log (2026-12-21)
+
+- Fixed the failing controller test by resolving its temporary root before comparing paths. Production containment checks were preserved. Corrected synthetic smoke-test AM timestamps to stay within 08:00-11:24, rather than accidentally placing 12 AM records first.
+- `npm test`: all 20 Node tests passed. These cover folder cancellation/confirmation, overlap, duplicate start, failed setup/import, registry write failure/retry, preserved data on forget, malformed registry/atomic-write failure, IPC sender/argument checks, sandboxed preload and existing adapter round trips.
+- `python3 -m unittest discover`: 98 tests, 97 passed, 1 skipped (host cannot create case-distinct files).
+- `npm run test:desktop`: passed repeatedly on the local macOS host. Real Electron/preload/IPC/Python imported 205 synthetic messages and an attachment; checked 100/100/5 paging, previous-page scroll restoration, UTF-8 full-body reassembly, source preservation, retained legacy config, restart with source removed, and stale body/page response guards. No renderer page errors were observed.
+- Inspected desktop, first-page, full-body and 420px narrow screenshots. No horizontal overflow/overlapping controls observed. Limited long previews visually so the explicit full-message action remains reachable. Scalar registry fields/counts are validated before use.
+- Desktop smoke uses mocked native picker/confirmation responses; actual OS folder-dialog interaction, native Windows UI and real exFAT are not claimed as tested. No personal chat exports, app registrations or caches were read/modified. Temporary test archives were cleaned; synthetic screenshots remain outside Git.
+- README and AGENTS now describe managed registration, restricted IPC, bounded reader, retry/forget behavior and smoke-test commands. Added Playwright as a development-only dependency for the optional GUI test; the regular Node test command remains cross-platform without shell glob expansion.
+- `npm audit --json` on 2026-12-21 reports four vulnerable packages (three high, one moderate): electron, extract-zip, http-cache-semantics and semver. Runtime/dependency remediation is a separate release blocker; no broad upgrade was performed in this task.
+- Remaining work: actual native picker/manual platform checks, richer startup reconciliation/relocation, progress/cooperative cancellation, drag/drop and media matching. This completes the local picker-to-reader slice, not all Electron integration milestones. No commit or push performed.
 
 ### Backend bridge slice contract
 
