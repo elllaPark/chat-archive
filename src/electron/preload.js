@@ -1,15 +1,20 @@
-const { contextBridge} = require('electron');
-const { ipcRenderer } = require('electron/renderer');
-const fs = require('fs');
+'use strict';
 
+// Sandboxed preload exposes named operations, never paths, require(), or raw IPC.
+const { contextBridge, ipcRenderer } = require('electron');
+const invoke = (channel, ...args) => ipcRenderer.invoke(channel, ...args);
 contextBridge.exposeInMainWorld('archivesAPI', {
-    list: () => ipcRenderer.invoke('archives:getAll'),
-    add: () => ipcRenderer.invoke('archives:add'),
-    addByPath: path => ipcRenderer.invoke('archives:addByPath', path),
-    remove: id => ipcRenderer.invoke('archives:remove', id)
-});
-
-contextBridge.exposeInMainWorld('electronAPI', {
-    getUserDataPath: () => ipcRenderer.sendSync('getUserDataPath'),
-    readJson: (p) => JSON.parse(fs.readFileSync(p, 'utf8'))
+    list: () => invoke('archives:list'),
+    add: () => invoke('archives:add'),
+    status: () => invoke('archives:status'),
+    resume: id => invoke('archives:resume', id),
+    open: id => invoke('archives:open', id),
+    messages: (id, cursor = null) => invoke('archives:messages', id, cursor),
+    messageBody: (id, messageId, cursor = null) => invoke('archives:body', id, messageId, cursor),
+    forget: id => invoke('archives:forget', id),
+    onImportStatus(callback) {
+        const listener = (_event, status) => callback(status);
+        ipcRenderer.on('archives:import-status', listener);
+        return () => ipcRenderer.removeListener('archives:import-status', listener);
+    },
 });
