@@ -5,11 +5,13 @@
   "main": "src/electron/main.js",
   "scripts": {
     "start": "electron .",
-    "test": "node --test tests/electron/archiveService.test.js"
+    "test": "node --test tests/electron/archiveService.test.js tests/electron/archiveController.test.js",
+    "test:desktop": "node tests/smoke/electron-import.cjs"
   },
   "author": "Ella P",
   "license": "ISC",
   "devDependencies": {
-    "electron": "^37.2.5"
+    "electron": "^37.2.5",
+    "playwright": "^1.66.1"
   }
 }

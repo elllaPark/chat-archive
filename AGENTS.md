@@ -2,7 +2,7 @@
 
 ## Project Overview
 
-This is a local Electron desktop app for archiving exported KakaoTalk chat data. It parses KakaoTalk `.txt` exports with Python, caches parsed messages locally, and displays them in a KakaoTalk-like chat UI.
+This is a local Electron desktop app for archiving exported KakaoTalk chat data. Python parses TXT/CSV transcripts into a verified managed archive (original files plus SQLite), and a sandboxed Electron renderer displays bounded chat pages.
 
 Treat this directory as the project root:
 
@@ -60,35 +60,29 @@ python3 src/parser/main.py <input.txt> <output.json>
 
 Run Python parser/archive/protocol tests with `python3 -m unittest discover`.
 Run main-process Python adapter tests with `npm test` (Node 20+, Python 3.12+).
+Run optional native desktop smoke tests with `npm run test:desktop` in a GUI session.
+They use synthetic exports and temporary userData; native picker responses are mocked.
 `CHAT_ARCHIVE_PYTHON` may specify a trusted development Python executable.
 Do not claim Windows/exFAT verification from host-only tests; report actual CI/device results.
 
 ## App Flow
 
-Legacy renderer import flow (not yet migrated to managed storage):
+1. Renderer invokes `archivesAPI.add()` with no path arguments.
+2. Main selects source/storage folders using native dialogs and confirms the UUID destination.
+3. `archiveController.js` persists a pending attempt via `archiveRegistry.js`.
+4. `archiveService.js` runs Python managed import and independently inspects completion.
+5. Atomically register the completed archive in userData/archive-registry.json.
+6. Renderer opens by archive ID and reads at most 100 messages per page.
+7. Long text uses a separate bounded body viewer. Failed imports remain available for explicit retry.
 
-1. Renderer calls `window.archivesAPI.add()` or `window.archivesAPI.addByPath(path)`.
-2. `src/electron/main.js` receives the request through IPC.
-3. Electron indexes selected `.txt` files.
-4. Electron runs the Python parser:
-
-```bash
-python3 src/parser/main.py input.txt output.json
-```
-
-5. Parsed messages are merged and sorted.
-6. Cached output is written under Electron `userData`:
-
-```text
-<userData>/archives/<archiveId>/index.json
-```
-
-7. Renderer reads the cached JSON and displays messages as chat bubbles.
+Originals/SQLite live in the chosen destination, not userData. Legacy config.json
+and caches stay untouched and appear as reimport-required entries. Forget only
+removes the association; it never deletes archive data. Source exports are retained.
 
 The managed Python backend under `src/archive/` separately preserves verified
 originals and a SQLite index. `src/electron/archiveService.js` is a main-only
 subprocess adapter for import/resume/inspect and bounded message/body queries.
-It is not connected to IPC or the renderer yet. Keep manual CLI compatibility;
+The adapter is now connected through scoped main-frame-only IPC. Keep manual CLI compatibility;
 `python3 -m archive --machine ...` opts into protocol v1 (set PYTHONPATH=src).
 See `docs/plans/electron-import-integration.md` for protocol limits and milestones.
 Never expose executable settings, arbitrary paths, SQL, or the adapter itself to
@@ -148,7 +142,7 @@ Ignored/generated items include:
 - Do not expose broad arbitrary filesystem access to the renderer.
 - Prefer narrow IPC methods with specific purposes.
 - Use `path.join` for filesystem paths.
-- Keep archive cache paths based on Electron `app.getPath('userData')`.
+- Keep registration under Electron `app.getPath('userData')`; managed archive data stays in the user-chosen destination.
 
 ### Preload
 
@@ -173,12 +167,9 @@ Ignored/generated items include:
 
 ## Known Issues
 
-- Drag-and-drop folder import may fail because modern Electron does not reliably expose dropped file paths as `file.path` in renderer code.
-- `src/electron/main.js` should use `archiveId` consistently; avoid `archiveID`.
-- `src/electron/main.js` currently scans only direct child `.txt` files in a selected folder.
+- Drag/drop is intentionally not connected yet; never restore renderer-side `File.path` or arbitrary path IPC.
 - Media files are not yet linked to `"Photo"` or `"Video"` messages.
-- The legacy UI and managed storage are not yet connected; picker/registration/reader migration is pending.
-- Search UI exists visually but is not a complete search feature yet.
+- Relocation, richer startup reconciliation, search/date navigation, progress and cooperative cancellation remain pending.
 - Automated Python and adapter tests exist; native GUI workflows still need separate verification.
 
 ## Verification Checklist
@@ -188,10 +179,11 @@ After changing import/indexing behavior:
 1. Run `npm start`.
 2. Add a folder through the native picker.
 3. If touched, test drag-and-drop import.
-4. Confirm archive metadata is saved in Electron `userData/config.json`.
-5. Confirm cache exists at `<userData>/archives/<archiveId>/index.json`.
+4. Confirm registrations/pending attempts in userData/archive-registry.json; do not modify legacy config.json.
+5. Confirm the chosen destination contains verified originals, archive.sqlite and manifest.json.
 6. Confirm messages render in the app.
 7. Restart the app and confirm the latest archive can reopen.
+8. Verify retries after failure, safe forget, bounded paging/full text and external-navigation/IPC rejection.
 
 After changing parser behavior:
 
