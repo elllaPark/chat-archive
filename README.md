@@ -53,7 +53,7 @@ local-data/        # Ignored local/private imports and generated files
 
 ## Requirements
 
-- Node.js 20+
+- Node.js 24+ (the development/CI baseline is Node 24; see `.nvmrc`)
 - npm
 - Python 3.12+ (development runtime; standalone bundling is pending)
 
@@ -62,14 +62,25 @@ local-data/        # Ignored local/private imports and generated files
 Install dependencies:
 
 ```bash
-npm install
+npm ci --ignore-scripts
+npm run setup:electron
 ```
 
-If Electron fails to launch because its app bundle is missing, rebuild Electron:
+If using nvm, run `nvm use` first. Otherwise select a Node 24 installation before
+running npm. No system-wide Node upgrade is performed by this repository.
+
+Electron 45.8.2 is pinned in package.json/lockfile. Electron 42+ downloads its
+binary lazily, so installation no longer depends on an npm postinstall hook.
+The explicit setup command downloads the locked version ahead of launching or
+running GUI tests; repeat it if the app bundle is missing:
 
 ```bash
-npm rebuild electron
+npm run setup:electron
 ```
+
+The normal Electron CLI can also download the binary on first use. Retain
+standard TLS and checksum verification; do not disable verification to repair
+an installation failure.
 
 ## Run The App
 
@@ -296,7 +307,7 @@ registry connect it to the picker and chat reader. Renderer Node integration is
 disabled, sandbox/context isolation are enabled, arbitrary readJson/path IPC is
 removed, and external navigation/window opening is blocked.
 
-Use Python 3.12+ and Node 20+. `CHAT_ARCHIVE_PYTHON` can select a trusted Python
+Use Python 3.12+ and Node 24+. `CHAT_ARCHIVE_PYTHON` can select a trusted Python
 executable (one executable path, not a shell command). Defaults are `python3` on
 macOS/Linux and `python` on Windows. The adapter sets its own working directory,
 module path and UTF-8 environment and checks the runtime before archive work.
@@ -349,6 +360,7 @@ memory and I/O costs are not eliminated by paged message reads. No measured
 ```bash
 npm test
 python3 -m unittest discover
+npm run setup:electron
 npm run test:desktop
 ```
 
@@ -367,8 +379,11 @@ is provided before cooperative cancellation exists. Forced OS termination is
 not clean cancellation. Atomic registry replacement does not promise full
 power-loss durability on every volume.
 
-Dependency audit on 2026-12-21 reports four vulnerable packages (three high,
-one moderate) in the existing Electron/download dependency tree. No broad
-runtime upgrade was made in this UI task; dependency remediation is required
-before release. Local-only navigation and sandboxing do not replace updating
-the runtime.
+The 2026-12-22 security update upgraded Electron 37.2.5 to 45.8.2 and replaced
+the old download dependency tree. A clean installation and full
+`npm audit --audit-level=moderate` (including development dependencies) reported
+zero known vulnerabilities, down from four vulnerable packages. CI uses Node 24,
+`npm ci --ignore-scripts` and the same full audit gate before Node tests. A zero
+audit result is a dated registry result, not a guarantee that the app has no
+vulnerabilities. See `docs/plans/dependency-security-update.md` for migration
+decisions, tests and unverified platform/packaging work.

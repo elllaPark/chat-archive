@@ -24,8 +24,13 @@ jobs:
           python-version: ${{ matrix.python }}
       - name: Run parser and archive tests
         run: python -m unittest discover -v
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         with:
-          node-version: '20'
+          node-version-file: '.nvmrc'
+          package-manager-cache: false
+      - name: Install locked dependencies without lifecycle scripts
+        run: npm ci --ignore-scripts
+      - name: Audit all dependencies including the desktop runtime
+        run: npm audit --audit-level=moderate
       - name: Run main-process adapter tests
         run: npm test
