@@ -37,13 +37,16 @@ local-data/        # Ignored local/private imports and generated data
 Install dependencies:
 
 ```bash
-npm install
+npm ci --ignore-scripts
+npm run setup:electron
 ```
 
-Restore Electron binary if `npm start` fails with missing Electron app bundle:
+Use Node 24 (see .nvmrc and package engines). Electron is pinned to 45.8.2;
+its npm package lazily installs the binary, rather than using postinstall.
+Restore the official binary if `npm start` reports a missing app bundle:
 
 ```bash
-npm rebuild electron
+npm run setup:electron
 ```
 
 Start the desktop app:
@@ -59,7 +62,10 @@ python3 src/parser/main.py <input.txt> <output.json>
 ```
 
 Run Python parser/archive/protocol tests with `python3 -m unittest discover`.
-Run main-process Python adapter tests with `npm test` (Node 20+, Python 3.12+).
+Run main-process Python adapter tests with `npm test` (Node 24+, Python 3.12+).
+Run full `npm audit --audit-level=moderate`, including development dependencies:
+Electron is a desktop runtime even though it is listed under devDependencies.
+Do not suppress findings or use audit fix --force without a scoped migration plan.
 Run optional native desktop smoke tests with `npm run test:desktop` in a GUI session.
 They use synthetic exports and temporary userData; native picker responses are mocked.
 `CHAT_ARCHIVE_PYTHON` may specify a trusted development Python executable.

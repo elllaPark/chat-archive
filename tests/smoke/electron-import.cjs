@@ -37,6 +37,15 @@ const ROOT = path.resolve(__dirname, '../..');
     const launch = async () => {
         app = await electron.launch({ executablePath: require('electron'), args: [ROOT], env, timeout: 30000 });
         const page = await app.firstWindow();
+        // Prove the upgraded binary is running, not a previously cached executable.
+        const runtime = await app.evaluate(({ app, BrowserWindow }) => ({
+            version: process.versions.electron,
+            preferences: BrowserWindow.getAllWindows()[0].webContents.getLastWebPreferences(),
+        }));
+        assert.equal(runtime.version, require('electron/package.json').version);
+        assert.equal(runtime.preferences.sandbox, true);
+        assert.equal(runtime.preferences.contextIsolation, true);
+        assert.equal(runtime.preferences.nodeIntegration, false);
         page.setDefaultTimeout(30000);
         page.on('pageerror', error => { rendererErrors.push(error.message); });
         await page.waitForFunction(() => window.archivesAPI && document.getElementById('status'));
