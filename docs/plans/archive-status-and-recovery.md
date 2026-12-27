@@ -1,0 +1,270 @@
+# Archive Status And Recovery
+
+## Goal
+
+Make registered archives and interrupted imports understandable and recoverable
+after restart, missing storage, or relocation, without deleting original data.
+This branch is planning only; implementation requires a separate task branch.
+
+## Problem
+
+A saved association does not prove that its destination is currently accessible
+or still contains the same archive. Users must be able to distinguish an
+unavailable location from an incomplete import or a failed inspection without
+being told incorrectly that data was deleted or corrupted.
+
+## Current behavior
+
+- `archiveRegistry.js` stores version 1 associations and pending attempts in
+  userData/archive-registry.json using atomic replacement. Invalid registries
+  fail closed; legacy configuration/cache files are not modified.
+- `archiveController.list()` labels every registered managed archive ready
+  without checking storage. `open()` inspects the archive and compares its ID.
+- Failed imports remain pending and Retry survives restart. `executeAttempt()`
+  chooses resume when archive.sqlite exists, otherwise starts import. File
+  existence alone does not establish that a database is valid or resumable.
+- A completed backend import whose registry promotion failed can already be
+  retried. There is no comprehensive read-only startup reconciliation or picker
+  to reconnect a completed archive at a new location.
+- Python `inspect_archive()` requires completed SQLite state, a matching
+  manifest, and verified-file existence/sizes. Full SHA-256 checking is optional.
+  It supports moved completed archives without their source export.
+- Incomplete imports require their recorded source and original destination.
+  Python machine mode collapses most inspection failures into
+  archive_operation_failed; precise UI classifications need typed outcomes,
+  not parsing exception messages.
+- Existing controller tests cover persisted retries, registration failure,
+  identity mismatch, atomic-save failure and non-destructive forget. They do
+  not establish removable-drive or relocation UI coverage.
+
+## Plan
+
+Implement read-only classification first, then scoped reconnect actions, then
+pending-attempt reconciliation. Keep each milestone independently testable.
+Do not add progress, cancellation, drag/drop, media matching or automatic repair.
+
+## Proposed approach
+
+### Separate persistence from observations
+
+Keep durable associations, pending attempts, and live check results separate.
+Do not persist a transient unavailable result as deletion or rewrite an archive.
+List entries immediately as unchecked; asynchronously check with concurrency 1,
+prioritizing the selected archive. Avoid blocking initial rendering and do not
+start a Python process for every archive at once. Existing inspection scans the
+file inventory, so it is not an O(1) health check or a 20 GB performance promise.
+
+Proposed public observations:
+
+| State | Meaning | Available action |
+| --- | --- | --- |
+| unchecked / checking | Not verified in this session / check active | Wait or select |
+| ready | Inspection passed and ID matches | Open, recheck, forget association |
+| location_unavailable | Recorded directory missing or inaccessible | Recheck, locate archive |
+| identity_mismatch | A different archive occupies the location | Locate correct archive |
+| unsupported | Explicitly unsupported archive schema | Retain association; explain limitation |
+| incomplete | Backend positively identified an unfinished managed archive | Retain; recovery guidance |
+| integrity_issue | Positive manifest/file/SQLite consistency failure | Retain; no automatic repair |
+| check_failed | Runtime, timeout, ambiguous I/O or unclassified failure | Retry check |
+| reimport_required | Existing legacy association | Explicit new import |
+
+A missing path does not prove that an external drive is disconnected. UI wording
+must say location unavailable. Runtime errors are not evidence of corrupt data.
+Ready means an existence/size inspection passed, not a full integrity hash check.
+Existing page/body identity checks remain required even after a ready result.
+
+### Read-only backend assessment contract
+
+Add a focused opt-in machine command such as `assess`, leaving manual CLI and
+existing inspect success responses compatible. Final command/result shape must
+be specified and tested before coding its adapter. Return bounded typed states
+and safe reason codes; never expose traceback text, absolute paths or messages.
+Reuse managed inspection helpers and typed exceptions rather than duplicate
+manifest rules or compare exception strings. Open SQLite read-only: never create
+missing databases, migrate schemas, resume, publish a manifest or acquire a
+writer operation merely to display status.
+
+Distinguish root-location failure from a missing file inside an accessible
+archive. Uncertain failures remain check_failed. An incomplete result is not
+authorization to resume and must not manufacture an archive ID from a folder name.
+Full hashing stays an explicit later action; no automatic startup hash scan.
+
+### Recheck and reconnect completed archives
+
+- Renderer supplies only a registered archive ID. Main owns the native picker
+  and canonicalizes the chosen existing directory; cancellation changes nothing.
+- Assess the candidate without modifying it. Require a completed matching
+  database/manifest, file checks, and the exact registered archive ID.
+- Reconnecting changes only the local association, after explicit confirmation.
+  It does not move/copy files, delete the old folder or import an arbitrary archive.
+- Equal IDs at multiple paths may be copies. Do not choose by modification time,
+  title or path similarity. Require an explicit choice; reject conflicting local
+  associations rather than silently merge them. ID equality is not authentication
+  or proof that two independently modified copies are byte-identical.
+- On save failure, retain the previous association. Preserve labels and existing
+  compatible registry data; no registry schema bump solely for transient states.
+- Snapshot the association generation for each check/read. Ignore late results
+  after reconnect, forget, selection change or a newer check. Invalidate page/body
+  cursors and caches on reconnect and reopen through the verified association.
+- Serialize reconnect/promotion with active import and registry mutations. No
+  directory watching, broad disk scanning or automatic path substitution.
+
+### Pending-attempt reconciliation and recovery
+
+Assess persisted attempts without automatically writing or resuming. An idle
+pending record does not mean a subprocess is still running after restart.
+
+| Observation | Policy |
+| --- | --- |
+| Valid completed destination | Offer explicit registration recovery after identity/conflict checks; do not copy again |
+| Recognized incomplete destination | Offer Retry only at the original destination with the recorded source available; backend revalidates on resume |
+| Destination absent | Explain unavailable location; never automatically recreate it on a potentially missing mount |
+| Source absent | Preserve attempt and copied bytes; request restoration to the recorded source location |
+| Foreign/corrupt/unsupported destination | Block resume; preserve all files and show a safe reason |
+| No destination created yet | Explicit retry may bootstrap only after source/storage checks and confirmation of the exact destination |
+
+Pending records currently lack a completed archive ID. Promotion must inspect
+the backend job's provenance against the recorded attempt, not accept any ready
+archive found at that path. If provenance cannot be established, require a new
+explicit workflow instead of guessing. Define this evidence in milestone 1's
+assessment contract. Do not bypass destination writer locks; lock conflicts on
+explicit resume remain a separate busy/error result.
+
+Do not support relocating unfinished imports, replacing their source paths, or
+cleaning partial files in this slice. Existing backend recovery remains the only
+writer for journal/copy/index/manifest state. Forget remains association-only;
+pending-attempt removal and registry repair are deferred, not silent cleanup.
+
+## Approach
+
+Extend the existing Python service, main-owned registry/controller and narrow
+preload APIs. Derive UI availability from read-only observations; mutate only
+associations on confirmed reconnect or backend-inspected promotion. Use synthetic
+fixtures and isolated userData throughout verification.
+
+## Why this approach
+
+It preserves the tested importer and its original-file guarantees, avoids a
+second SQLite implementation in JavaScript, and keeps filesystem authority out
+of the renderer. Small milestones isolate classification errors from recovery
+writes. Missing drives and malformed archives stay visible instead of vanishing.
+
+## Alternatives considered
+
+1. Check or hash everything before showing the window: delays startup and causes
+   excessive I/O on large/removable archives. Use queued, explicit observations.
+2. Automatically scan disks and reconnect by name: private, expensive and prone
+   to selecting another archive. Use a user-authorized picker and exact identity.
+3. Reimport on every failure: duplicates large media and obscures recoverable
+   registration failures. Reuse completed archives or resume known jobs safely.
+4. Repair databases or relocate incomplete jobs now: crosses existing recovery
+   invariants. Preserve data and defer until a separate migration design exists.
+
+## Decision log
+
+- Date: 2026-12-26 (local PST calendar date)
+- Decision: Plan on docs/archive-recovery-plan from origin/main 03e7914,
+  including the merged dependency security update.
+- Reason: Picker/reader and security prerequisites are merged; worktree was clean.
+- Tradeoff: No recovery functionality is delivered by this documentation branch.
+
+- Date: Same planning session
+- Decision: Read-only assessment, explicit same-ID reconnect, original-path-only
+  incomplete resume, and explicit completed-attempt promotion.
+- Reason: Availability checks must never cause an import, repair or deletion.
+- Tradeoff: Some failures require restoring the original path or manual assistance.
+
+## Expected files to change
+
+Planning branch only:
+- This document: detailed contract, scope, milestones and verification.
+- docs/plans/electron-import-integration.md: link this follow-up without marking
+  unimplemented milestones complete.
+
+Future implementation, subject to focused inspection:
+- src/archive/managed.py and CLI/protocol modules: typed read-only assessment,
+  provenance and safe result/error serialization; no archive migration intended.
+- src/electron/archiveService.js: bounded response validation and assessment calls.
+- src/electron/archiveController.js / archiveRegistry.js: queued observations,
+  authorized reconnect, safe promotion and mutation serialization.
+- src/electron/main.js / preload.js: scoped IPC/lifecycle wiring if required.
+- src/renderer/handleArchive.js / index.html and narrowly scoped CSS: states,
+  recheck/reconnect actions and stale-response guards; no redesign.
+- Focused Python/Node tests and tests/smoke/electron-import.cjs: recovery coverage.
+- README.md / AGENTS.md and plans: actual behavior and verified limitations.
+
+## Implementation steps
+
+- [x] Inspect current controller, registry, service and backend inspection behavior.
+- [x] Write this plan before implementation.
+- [ ] Milestone 1: specify/test typed assessment and pending provenance; add the
+  read-only backend command and adapter without reconnect or recovery writes.
+- [ ] Milestone 2: add session observations, queued startup/on-demand checks and
+  UI states. Preserve unchanged associations on any check failure.
+- [ ] Milestone 3: add confirmed completed-archive reconnect with exact ID checks,
+  atomic association update, serialization and stale-page invalidation.
+- [ ] Milestone 4: add read-only pending reconciliation and explicit promotion or
+  original-path retry with provenance checks; never auto-resume on startup.
+- [ ] Run regression/synthetic desktop checks, review privacy and record actual
+  CI/platform results before claiming completion.
+
+## Verification plan
+
+- Python: valid/moved complete archive, missing root, inaccessible root, missing
+  original, wrong size, invalid SQLite, mismatched manifest, unsupported schema,
+  recognized unfinished job, provenance mismatch and writer-lock conflict.
+  Check outcomes without file/DB/manifest mutations or database creation. A full
+  hash check must remain distinct from normal existence/size assessment.
+- Node: unchanged registry after failed/cancelled checks; immediate unchecked
+  listing; queue concurrency; runtime failure versus integrity result; reconnect
+  same/different ID; duplicate-copy choice; atomic save failure; delayed responses
+  after forget/reconnect; invalid IPC senders/arguments and path rejection.
+- Recovery: backend complete before registry save failure; interrupted copy,
+  indexing and manifest stages; missing source/destination; foreign database at
+  recorded path. Assert no false-ready, repeated indexing, automatic retry,
+  overwritten bytes or deletion. Existing unrelated/legacy files remain unchanged.
+- Desktop: synthetic import, restart, unavailable location, failed reconnect,
+  valid reconnect and reopening without source, pending recovery and preserved
+  source/archive bytes. Exercise desktop/narrow states with isolated userData.
+  Renaming a temporary directory simulates absence, not real drive disconnect.
+- Run npm test, python3 -m unittest discover, npm run test:desktop where a GUI
+  exists, and git diff --check. Remote macOS/Windows/Linux results, native picker
+  checks, real removable storage/exFAT, permission behavior and power-loss testing
+  must be reported separately. No 20 GB scalability claim without measurement.
+- Planning branch: inspect Markdown links and diff; confirm documentation-only
+  changes. No runtime tests are needed or claimed for this planning-only change.
+
+## Open questions
+
+- Exact bounded assessment fields and provenance available for legacy pending
+  attempts: settle with fixtures before milestone 1 implementation.
+- Which backend failures can be classified reliably across Windows/macOS/Linux?
+  Preserve check_failed for uncertain cases rather than promise precision.
+- Registry corruption backup/repair, volume identity, network shares, untrusted
+  path/symlink races, Windows long paths and multi-app-instance registry writes
+  need separate designs. Inspection is not an adversarial sandbox guarantee.
+- When should users request full hash verification? It may run for hours and
+  needs a later progress/cancellation contract, not an automatic startup scan.
+
+## Changes made
+
+Created this scoped recovery plan and linked it from the Electron integration
+plan. No implementation, registry, archive or private export changes.
+
+## Verification
+
+Read current source/test boundaries and checked the documentation diff. No Python,
+Node, GUI or remote CI execution is claimed by this planning branch.
+
+## Risks / follow-ups
+
+Filesystem availability can change immediately after a check; reads must still
+validate identity and report failures. Existing inspection has inventory I/O and
+memory costs. Reconnection cannot repair lost files or prove backup integrity.
+Keep progress/cancellation, drag/drop, media playback, packaging and actual
+removable-drive durability as separate follow-ups.
+
+## Implementation log
+
+- Planning only: inspected registry/controller/service, managed inspection,
+  machine error handling and existing controller tests; recorded gaps above.
