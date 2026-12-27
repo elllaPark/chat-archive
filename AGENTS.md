@@ -91,6 +91,13 @@ subprocess adapter for import/resume/inspect and bounded message/body queries.
 The adapter is now connected through scoped main-frame-only IPC. Keep manual CLI compatibility;
 `python3 -m archive --machine ...` opts into protocol v1 (set PYTHONPATH=src).
 See `docs/plans/electron-import-integration.md` for protocol limits and milestones.
+Read-only `service.assess(destination, { expectedArchiveId, expectedSource })`
+and Python `--machine assess` are backend-only; no renderer IPC is added yet.
+See `docs/plans/archive-status-and-recovery.md` for its fixed 4 KiB response,
+typed observations and non-writing SQLite policy. Expected source paths must
+be canonical recorded paths; provenance booleans are not authority to resume
+or promote a pending import. Do not auto-repair, recreate missing destinations,
+or equate ordinary existence/size readiness with full hash verification.
 Never expose executable settings, arbitrary paths, SQL, or the adapter itself to
 renderer code. Cursors are validated positions, not filesystem authorization.
 

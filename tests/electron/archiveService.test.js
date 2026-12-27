@@ -11,6 +11,8 @@ const { createArchiveService } = require('../../src/electron/archiveService');
 
 const summary = { archiveId: 'test-archive', messageCount: 1, assetCount: 0, fileCount: 1 };
 const runtime = { pythonVersion: [3, 12, 0] };
+const assessed = { state: 'ready', reason: 'inspection_passed', archiveId: summary.archiveId,
+    summary, provenance: null };
 const wire = (command, result, extra = {}) => JSON.stringify({
     protocolVersion: 1, command, status: 'completed', result, ...extra,
 }) + '\n';
@@ -150,6 +152,14 @@ test('real Python import/inspect/pages/body/resume round trip', async t => {
     const created = await service.importArchive(source, destination);
     assert.equal(created.messageCount, 4);
     assert.deepEqual(await service.inspect(destination), created);
+    // The controller stores realpath values; macOS /var is an alias of /private/var.
+    assert.deepEqual(await service.assess(destination, { expectedArchiveId: created.archiveId,
+        expectedSource: fs.realpathSync(source) }), {
+        state: 'ready', reason: 'inspection_passed', archiveId: created.archiveId,
+        summary: created, provenance: { sourceMatches: true, destinationMatches: true },
+    });
+    assert.equal((await service.assess(destination, { expectedArchiveId: 'different' })).state, 'identity_mismatch');
+    assert.equal((await service.assess(path.join(root, 'missing'))).state, 'location_unavailable');
     const first = await service.messages(destination, created.archiveId, { limit: 2 });
     assert.equal(first.messages.length, 2);
     const second = await service.messages(destination, created.archiveId, { cursor: first.nextCursor });
@@ -169,4 +179,93 @@ test('real Python import/inspect/pages/body/resume round trip', async t => {
     } while (cursor !== null);
     assert.equal(fragments.join(''), longBody);
     assert.deepEqual(await service.resume(destination), created);
+});
+
+test('assessment uses trusted no-shell paths and returns observations, not resume instructions', async () => {
+    const destination = path.resolve('archive with spaces');
+    const source = path.resolve('source with spaces');
+    const service = createArchiveService({ spawnProcess: fakeSpawn((child, args, options) => {
+        assert.equal(options.shell, false);
+        if (args[3] === 'assess') {
+            assert.deepEqual(args.slice(4), [destination, `--expected-archive-id=${summary.archiveId}`,
+                '--expected-source', source]);
+        }
+        child.stdout.write(wire(args[3], args[3] === 'runtime' ? runtime : {
+            ...assessed, provenance: { sourceMatches: true, destinationMatches: false },
+        }));
+        child.emit('close', 0, null);
+    }) });
+    const result = await service.assess(destination, { expectedArchiveId: summary.archiveId, expectedSource: source });
+    assert.equal(result.state, 'ready');
+    assert.equal(result.provenance.destinationMatches, false);
+    for (const [state, reason] of [
+        ['location_unavailable', 'location_missing'], ['unsupported', 'unsupported_schema'],
+        ['integrity_issue', 'manifest_missing'], ['check_failed', 'archive_busy'],
+    ]) {
+        const observation = { state, reason, archiveId: null, summary: null, provenance: null };
+        assert.deepEqual(await serviceWithReply(wire('assess', observation)).assess(destination), observation);
+    }
+    const incomplete = { ...assessed, state: 'incomplete', reason: 'import_incomplete', summary: null };
+    assert.deepEqual(await serviceWithReply(wire('assess', incomplete)).assess(destination), incomplete);
+});
+
+test('assessment rejects invalid request options before launching Python', async () => {
+    const service = createArchiveService({ spawnProcess: () => { throw new Error('must not launch'); } });
+    await assert.rejects(service.assess('relative'), { code: 'invalid_path' });
+    await assert.rejects(service.assess(path.resolve('a'), { expectedSource: 'relative' }), { code: 'invalid_path' });
+    for (const expectedArchiveId of ['', 123, 'bad id', 'id\n', 'x'.repeat(129)]) {
+        await assert.rejects(service.assess(path.resolve('a'), { expectedArchiveId }), { code: 'invalid_archive_id' });
+    }
+});
+
+test('assessment rejects malformed and contradictory state, identity, counts and provenance', async () => {
+    const invalid = [
+        { ...assessed, state: 'unknown' }, { ...assessed, reason: 'manifest_missing' },
+        { ...assessed, archiveId: null }, { ...assessed, archiveId: 'bad id' },
+        { ...assessed, summary: null }, { ...assessed, summary: { ...summary, messageCount: -1 } },
+        { ...assessed, summary: { ...summary, archiveId: 'different' } },
+        { ...assessed, privatePath: '/private' },
+        { ...assessed, provenance: { sourceMatches: 1, destinationMatches: true } },
+        { ...assessed, provenance: { sourceMatches: true, destinationMatches: true, path: '/private' } },
+        { ...assessed, state: 'incomplete', reason: 'import_incomplete' },
+        { state: 'check_failed', reason: 'io_error', archiveId: 'unexpected', summary: null, provenance: null },
+    ];
+    for (const result of invalid) {
+        await assert.rejects(serviceWithReply(wire('assess', result)).assess(path.resolve('a')),
+            { code: 'invalid_backend_response' });
+    }
+    await assert.rejects(serviceWithReply(wire('assess', assessed)).assess(path.resolve('a'), {
+        expectedArchiveId: 'different',
+    }), { code: 'invalid_backend_response' });
+    await assert.rejects(serviceWithReply(wire('assess', assessed)).assess(path.resolve('a'), {
+        expectedSource: path.resolve('source'),
+    }), { code: 'invalid_backend_response' });
+    const unsolicited = { ...assessed, provenance: { sourceMatches: true, destinationMatches: true } };
+    await assert.rejects(serviceWithReply(wire('assess', unsolicited)).assess(path.resolve('a')),
+        { code: 'invalid_backend_response' });
+    const mismatch = { ...assessed, state: 'identity_mismatch', reason: 'archive_id_mismatch', summary: null };
+    await assert.rejects(serviceWithReply(wire('assess', mismatch)).assess(path.resolve('a')),
+        { code: 'invalid_backend_response' });
+    await assert.rejects(serviceWithReply(wire('assess', mismatch)).assess(path.resolve('a'), {
+        expectedArchiveId: summary.archiveId,
+    }), { code: 'invalid_backend_response' });
+});
+
+test('assessment enforces its own byte cap and read timeout', async () => {
+    const overflowing = createArchiveService({ spawnProcess: fakeSpawn((child, args) => {
+        if (args[3] === 'runtime') {
+            child.stdout.write(wire('runtime', runtime)); child.emit('close', 0, null);
+        } else child.stdout.write(Buffer.alloc(4097));
+    }) });
+    await assert.rejects(overflowing.assess(path.resolve('a')), { code: 'response_too_large' });
+    const hanging = createArchiveService({ readTimeoutMs: 15, spawnProcess: fakeSpawn((child, args) => {
+        if (args[3] === 'runtime') {
+            child.stdout.write(wire('runtime', runtime)); child.emit('close', 0, null);
+        }
+    }) });
+    await assert.rejects(hanging.assess(path.resolve('a')), { code: 'backend_timeout' });
+    await assert.rejects(serviceWithReply(wire('inspect', summary)).assess(path.resolve('a')),
+        { code: 'invalid_backend_response' });
+    await assert.rejects(serviceWithReply(wire('assess', assessed).repeat(2)).assess(path.resolve('a')),
+        { code: 'invalid_backend_response' });
 });

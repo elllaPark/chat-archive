@@ -4,7 +4,8 @@
 
 Make registered archives and interrupted imports understandable and recoverable
 after restart, missing storage, or relocation, without deleting original data.
-This branch is planning only; implementation requires a separate task branch.
+The original docs/archive-recovery-plan branch was planning only. Milestone 1
+is implemented separately on feature/archive-assessment as recorded below.
 
 ## Problem
 
@@ -14,6 +15,8 @@ unavailable location from an incomplete import or a failed inspection without
 being told incorrectly that data was deleted or corrupted.
 
 ## Current behavior
+
+Baseline inspected before milestone 1, at main c59f3d4:
 
 - `archiveRegistry.js` stores version 1 associations and pending attempts in
   userData/archive-registry.json using atomic replacement. Invalid registries
@@ -197,7 +200,7 @@ Future implementation, subject to focused inspection:
 
 - [x] Inspect current controller, registry, service and backend inspection behavior.
 - [x] Write this plan before implementation.
-- [ ] Milestone 1: specify/test typed assessment and pending provenance; add the
+- [x] Milestone 1: specify/test typed assessment and pending provenance; add the
   read-only backend command and adapter without reconnect or recovery writes.
 - [ ] Milestone 2: add session observations, queued startup/on-demand checks and
   UI states. Preserve unchanged associations on any check failure.
@@ -236,8 +239,10 @@ Future implementation, subject to focused inspection:
 
 ## Open questions
 
-- Exact bounded assessment fields and provenance available for legacy pending
-  attempts: settle with fixtures before milestone 1 implementation.
+- Milestone 1 fixes bounded assessment fields and path-match evidence. Legacy
+  pending attempts have no unique backend attempt token; matching recorded paths
+  alone must not authorize later promotion. Resolve stronger evidence or an
+  explicit alternative workflow before milestone 4.
 - Which backend failures can be classified reliably across Windows/macOS/Linux?
   Preserve check_failed for uncertain cases rather than promise precision.
 - Registry corruption backup/repair, volume identity, network shares, untrusted
@@ -249,12 +254,14 @@ Future implementation, subject to focused inspection:
 ## Changes made
 
 Created this scoped recovery plan and linked it from the Electron integration
-plan. No implementation, registry, archive or private export changes.
+plan in the planning branch. Milestone 1 subsequently adds read-only assessment,
+typed shared inspection, a validated service adapter and synthetic tests. No UI,
+registry, archive schema or private export changes.
 
 ## Verification
 
-Read current source/test boundaries and checked the documentation diff. No Python,
-Node, GUI or remote CI execution is claimed by this planning branch.
+The original planning branch checked documentation only. Milestone 1 verification
+results are recorded below; no remote CI or device coverage is inferred from them.
 
 ## Risks / follow-ups
 
@@ -266,5 +273,89 @@ removable-drive durability as separate follow-ups.
 
 ## Implementation log
 
+### Milestone 1 contract (feature/archive-assessment)
+
+- Goal/plan: add read-only Python `assess` and its trusted main-process adapter,
+  with focused tests before any UI/reconnect/promotion writes. Base: main c59f3d4.
+- Approach: reuse typed managed inspection helpers; keep existing inspect/import
+  success schemas and manual commands unchanged. Add a separate assessment module
+  rather than duplicate manifest checks or expand the UI controller now.
+- Wire: protocol v1 command `assess destination`, optional `--expected-archive-id`
+  and `--expected-source` (trusted main only). Fixed result keys: state, reason,
+  archiveId, summary, provenance. Summary is the existing four-field counts/ID
+  object only when ready. Identity is otherwise null except recognized incomplete
+  archives or identity mismatch. Provenance is null unless expected-source was
+  supplied and a ready/incomplete managed identity was inspected; then it contains
+  boolean sourceMatches and destinationMatches, comparing recorded absolute paths
+  to expected source and assessed destination. No raw paths/job diagnostics cross
+  the protocol. Matching paths are evidence, not unique attempt authentication:
+  records lack a stored controller-attempt token, so automatic promotion remains
+  forbidden. Later promotion must resolve this limitation explicitly.
+- States/reasons: ready/inspection_passed; location_unavailable/location_missing,
+  location_inaccessible or location_not_directory; unsupported/unsupported_schema
+  or not_managed; incomplete/import_incomplete; identity_mismatch/archive_id_mismatch;
+  integrity_issue/invalid_database, invalid_metadata, manifest_mismatch,
+  manifest_missing, original_missing, original_size_mismatch or unsafe_archive_path;
+  check_failed/io_error, database_unavailable, archive_busy or unexpected_error.
+  Expected negative observations are successful assessment responses, not CLI
+  failures. Invalid arguments/runtime/transport remain errors. Cap assess at 4 KiB
+  including envelope/newline on both ends; default adapter read timeout unchanged.
+- Read-only invariant: assessment uses SQLite mode=ro plus immutable=1 to avoid
+  sidecar/recovery writes; refuse nonempty WAL/rollback journals and observe DB
+  identity/size/mtime plus sidecars before/after. Concurrent changes yield a failed
+  check, not a readiness guarantee. This is not a lock or adversarial race-proof
+  snapshot. Do not use immutable reading to ignore a live WAL. No writer lock,
+  migrations, filesystem repair, full hashing, source contents or registry access.
+- Why: typed outcomes preserve ambiguous errors without parsing exception strings;
+  upstream checks stay shared with inspect. Alternatives: exception-string matching
+  is brittle; normal SQLite ro can create sidecars in WAL mode; eager hashing is
+  expensive and outside this slice.
+- Expected files: src/archive/assessment.py, managed.py, protocol.py, __main__.py,
+  __init__.py; src/electron/archiveService.js; focused Python and Node adapter tests;
+  README.md, AGENTS.md and this plan. No renderer/controller/registry changes.
+- Verification: valid/moved/incomplete archives, missing/inaccessible locations,
+  unsupported/foreign/corrupt DBs, missing/mismatched files/manifest, provenance,
+  active journal/concurrent changes, sanitized protocol, malformed/contradictory
+  adapter responses, caps/timeouts and real Python round trip. Snapshot archive
+  contents before/after assessment. Run existing Python/Node regressions and diff
+  checks; no GUI/device or remote CI claim without an actual run.
+
 - Planning only: inspected registry/controller/service, managed inspection,
   machine error handling and existing controller tests; recorded gaps above.
+
+### Milestone 1 implementation and verification
+
+- Added src/archive/assessment.py for fixed-shape sanitized observations, absolute
+  argument checks, identity/path-match evidence, immutable read-only SQLite and
+  journal/database-change guards. Only expected source path text is compared;
+  source exports are never opened by assessment.
+- Extracted typed managed identity/completion helpers in managed.py so assessment
+  and existing inspect share manifest and original-file checks. Existing inspect,
+  import/resume and message/body response schemas remain unchanged.
+- Added public Python assess_archive and manual/machine assess CLI, protocol v1
+  with a 4096-byte response cap. Expected negative observations exit successfully;
+  invalid arguments use the existing sanitized failure envelope.
+- Extended archiveService.js with trusted assess(), exact state/reason/key/count
+  validation, request-bound identity/provenance checks, existing timeout semantics
+  and its own 4 KiB transport cap. No preload/IPC/controller/renderer wiring added.
+- Added 19 synthetic Python tests and 4 Node tests plus real Python round-trip
+  assertions. Coverage includes moved/missing/incomplete archives, original and
+  manifest failures, unsupported/foreign/corrupt DBs, actual uncheckpointed WAL,
+  simulated permissions/concurrent changes, unchanged bytes/mtimes/entries,
+  unsafe paths, sanitized output and malformed/oversized/timed-out responses.
+- Initial Node round-trip expectation exposed macOS /var versus /private/var
+  aliasing. The test now supplies fs.realpathSync(source), matching the existing
+  controller's canonical persisted path contract; assessment does not resolve or
+  read missing source folders to guess equivalence.
+- Final python3 -m unittest discover: 117 tests, 116 passed, 1 skipped for host
+  case-distinct filename support. npm test on bundled Node 24: all 24 passed.
+- Existing npm run test:desktop passed with 205 synthetic messages and isolated
+  userData, covering real Electron import, paging, long text and source-independent
+  restart. This is existing-flow regression coverage, not a new assessment UI test;
+  native dialog responses remain mocked. No personal data used.
+- README/AGENTS document API usage, states, readonly policy, canonical source paths,
+  and the limits of path-match evidence and existence/size readiness.
+- git diff --check passed. No commit/push or remote CI run performed for this task.
+  Native Windows GUI, real exFAT/removable devices, power-loss safety and 20 GB
+  performance remain unverified. Next milestone is session observations/UI states,
+  not automatic recovery or promotion.
