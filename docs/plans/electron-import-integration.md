@@ -111,6 +111,13 @@ Proposed narrow preload methods (final names to be agreed before implementation)
 - Preserve existing cache entries without deleting or silently converting them. Mark them as legacy cache entries in the adapter, distinguish missing cache from missing managed archive, and offer explicit reimport into a separate managed destination. Legacy entries are not verified backups.
 - `forget` removes only registry association, never originals, SQLite, or a managed destination. Data deletion requires a separate future design and explicit confirmation.
 
+### Archive status and recovery follow-up
+
+See [Archive Status And Recovery](archive-status-and-recovery.md) for the next
+scoped plan: read-only availability assessment, confirmed same-ID reconnect,
+and pending-attempt reconciliation. This is planning only; the recovery milestone
+below remains unchecked until implementation and verification are complete.
+
 ### Progress, cancellation, and drag/drop
 
 - Add phase-aware, throttled progress from the backend after the first vertical slice: inventory, copy, verification, indexing, finalization. Do not invent percentages for phases without known totals.
