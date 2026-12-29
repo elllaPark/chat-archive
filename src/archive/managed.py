@@ -21,6 +21,14 @@ from .storage import DEFAULT_RESERVE_BYTES, build_inventory
 from .filesystem import probe_storage, publish_no_replace, sync_file, recover_publications
 
 
+class ArchiveInspectionError(ValueError):
+    """Stable classification for readers; human messages remain CLI-compatible."""
+
+    def __init__(self, state, reason, message):
+        self.state, self.reason = state, reason
+        super().__init__(message)
+
+
 def _connect(path: Path, *, readonly=False):
     if path.is_symlink():
         raise ValueError('Archive database must not be a symlink')
@@ -288,6 +296,70 @@ def import_managed_archive(source, destination, *, reserve_bytes=DEFAULT_RESERVE
                 raise
 
 
+def _managed_identity(connection):
+    """Read a recognized job without migrating or resuming its database."""
+    if connection.execute('PRAGMA user_version').fetchone()[0] != SCHEMA_VERSION:
+        raise ArchiveInspectionError('unsupported', 'unsupported_schema',
+                                     'Unsupported managed archive version')
+    tables = {row[0] for row in connection.execute(
+        "SELECT name FROM sqlite_master WHERE type='table'"
+    )}
+    if not {'managed_archive', 'import_jobs', 'import_files', 'imports'} <= tables:
+        raise ArchiveInspectionError('unsupported', 'not_managed',
+                                     'Database is not a managed archive')
+    metadata = connection.execute('SELECT * FROM managed_archive WHERE singleton=1').fetchone()
+    if metadata is None:
+        raise ArchiveInspectionError('integrity_issue', 'invalid_metadata',
+                                     'Database has no managed archive identity')
+    job = connection.execute('SELECT * FROM import_jobs WHERE id=?', (metadata['job_id'],)).fetchone()
+    if job is None or job['state'] not in ('running', 'paused', 'failed', 'completed'):
+        raise ArchiveInspectionError('integrity_issue', 'invalid_metadata',
+                                     'Archive import job is invalid')
+    return metadata, job
+
+
+def _inspect_connection(connection, root, *, verify_files=False):
+    """Shared completion checks for inspect and read-only assessment."""
+    metadata, job = _managed_identity(connection)
+    if job['state'] != 'completed':
+        raise ArchiveInspectionError('incomplete', 'import_incomplete', 'Archive import is incomplete')
+    try:
+        expected = _manifest(connection)
+    except (ValueError, TypeError, KeyError) as exc:
+        raise ArchiveInspectionError('integrity_issue', 'invalid_metadata',
+                                     'Archive index metadata is invalid') from exc
+    try:
+        with _reader(root / 'manifest.json') as stream:
+            actual = json.load(stream)
+    except FileNotFoundError as exc:
+        raise ArchiveInspectionError('integrity_issue', 'manifest_missing',
+                                     'Archive manifest is missing') from exc
+    except (ValueError, UnicodeError) as exc:
+        raise ArchiveInspectionError('integrity_issue', 'manifest_mismatch',
+                                     'Archive manifest is invalid') from exc
+    if actual != expected:
+        raise ArchiveInspectionError('integrity_issue', 'manifest_mismatch',
+                                     'Archive manifest does not match database')
+    if verify_files:
+        _verify_originals(connection, expected['jobId'], root, DEFAULT_CHUNK_BYTES)
+    else:
+        for record in _files(connection, expected['jobId']):
+            try:
+                with _reader(_relative(root, record['stored_relative_path'])) as stream:
+                    if record['state'] != 'verified' or os.fstat(stream.fileno()).st_size != record['expected_size']:
+                        raise ArchiveInspectionError('integrity_issue', 'original_size_mismatch',
+                                                     'Archived file is missing or incomplete')
+            except FileNotFoundError as exc:
+                raise ArchiveInspectionError('integrity_issue', 'original_missing',
+                                             'Archived original is missing') from exc
+            except ArchiveInspectionError:
+                raise
+            except ValueError as exc:
+                raise ArchiveInspectionError('integrity_issue', 'unsafe_archive_path',
+                                             'Archived file path is unsafe') from exc
+    return expected
+
+
 def inspect_archive(destination, *, verify_files=False) -> dict:
     """Read a ready archive after restart/relocation without its source export.
 
@@ -296,20 +368,4 @@ def inspect_archive(destination, *, verify_files=False) -> dict:
     """
     root = Path(destination).expanduser().resolve(strict=True)
     with closing(_connect(root / 'archive.sqlite', readonly=True)) as connection:
-        if connection.execute('PRAGMA user_version').fetchone()[0] != SCHEMA_VERSION:
-            raise ValueError('Unsupported managed archive version')
-        expected = _manifest(connection)
-        job = connection.execute('SELECT state FROM import_jobs WHERE id=?', (expected['jobId'],)).fetchone()
-        if job is None or job['state'] != 'completed':
-            raise ValueError('Archive import is incomplete')
-        with _reader(root / 'manifest.json') as stream:
-            if json.load(stream) != expected:
-                raise ValueError('Archive manifest does not match database')
-        if verify_files:
-            _verify_originals(connection, expected['jobId'], root, DEFAULT_CHUNK_BYTES)
-        else:
-            for record in _files(connection, expected['jobId']):
-                with _reader(_relative(root, record['stored_relative_path'])) as stream:
-                    if record['state'] != 'verified' or os.fstat(stream.fileno()).st_size != record['expected_size']:
-                        raise ValueError('Archived file is missing or incomplete')
-        return expected
+        return _inspect_connection(connection, root, verify_files=verify_files)

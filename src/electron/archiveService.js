@@ -8,6 +8,19 @@ const { TextDecoder } = require('node:util');
 
 const PAGE_BYTES = 1024 * 1024;
 const BODY_BYTES = 512 * 1024;
+const ASSESSMENT_BYTES = 4096;
+const archiveIdOK = value => typeof value === 'string' && value.length >= 1 && value.length <= 128 &&
+    !/[^A-Za-z0-9_-]/.test(value);
+const assessmentReasons = {
+    ready: ['inspection_passed'],
+    location_unavailable: ['location_missing', 'location_inaccessible', 'location_not_directory'],
+    unsupported: ['unsupported_schema', 'not_managed'],
+    incomplete: ['import_incomplete'],
+    identity_mismatch: ['archive_id_mismatch'],
+    integrity_issue: ['invalid_database', 'invalid_metadata', 'manifest_mismatch',
+        'manifest_missing', 'original_missing', 'original_size_mismatch', 'unsafe_archive_path'],
+    check_failed: ['io_error', 'database_unavailable', 'archive_busy', 'unexpected_error'],
+};
 const validId = value => Number.isSafeInteger(value) && value > 0;
 function cursorOK(value) {
     if (value === null) return true;
@@ -32,8 +45,25 @@ class ArchiveServiceError extends Error {
     }
 }
 
+function validAssessment(result) {
+    if (!keysMatch(result, ['state', 'reason', 'archiveId', 'summary', 'provenance']) ||
+        !Object.hasOwn(assessmentReasons, result.state) ||
+        !assessmentReasons[result.state].includes(result.reason)) return false;
+    const identified = ['ready', 'incomplete', 'identity_mismatch'].includes(result.state);
+    if (identified ? !archiveIdOK(result.archiveId) : result.archiveId !== null) return false;
+    if (result.state === 'ready') {
+        if (!validResult('inspect', result.summary) || result.summary.archiveId !== result.archiveId) return false;
+    } else if (result.summary !== null) return false;
+    // Provenance is path-match evidence only, never authority to promote a job.
+    return result.provenance === null || (['ready', 'incomplete'].includes(result.state) &&
+        keysMatch(result.provenance, ['sourceMatches', 'destinationMatches']) &&
+        typeof result.provenance.sourceMatches === 'boolean' &&
+        typeof result.provenance.destinationMatches === 'boolean');
+}
+
 function validResult(command, result) {
     if (!result || typeof result !== 'object' || Array.isArray(result)) return false;
+    if (command === 'assess') return validAssessment(result);
     if (command === 'runtime') {
         const v = result.pythonVersion;
         return keysMatch(result, ['pythonVersion']) && Array.isArray(v) && v.length === 3 && v.every(Number.isInteger) &&
@@ -85,7 +115,7 @@ function createArchiveService({ pythonExecutable, spawnProcess = spawn, readTime
             // Import/resume may legitimately take hours; cancellation is a later
             // cooperative protocol, not a short request timeout or pretend pause.
             const timed = !['import', 'resume'].includes(command);
-            const cap = command === 'body' ? BODY_BYTES : PAGE_BYTES;
+            const cap = command === 'assess' ? ASSESSMENT_BYTES : command === 'body' ? BODY_BYTES : PAGE_BYTES;
             const stop = code => {
                 if (!failure) {
                     failure = code;
@@ -191,6 +221,24 @@ function createArchiveService({ pythonExecutable, spawnProcess = spawn, readTime
         resume: destination => importAndInspect('resume', [approvedPath(destination)], destination),
         inspect: (destination, { verifyFiles = false } = {}) => request('inspect',
             [approvedPath(destination), ...(verifyFiles ? ['--verify-files'] : [])]),
+        async assess(destination, { expectedArchiveId = null, expectedSource = null } = {}) {
+            const args = [approvedPath(destination)];
+            if (expectedArchiveId !== null) {
+                if (!archiveIdOK(expectedArchiveId)) throw new ArchiveServiceError('invalid_archive_id');
+                args.push(`--expected-archive-id=${expectedArchiveId}`);
+            }
+            if (expectedSource !== null) args.push('--expected-source', approvedPath(expectedSource));
+            const result = await request('assess', args);
+            const identified = ['ready', 'incomplete'].includes(result.state);
+            // Check response against this request, not just the generic wire shape.
+            if ((identified && expectedArchiveId !== null && result.archiveId !== expectedArchiveId) ||
+                (result.state === 'identity_mismatch' &&
+                    (expectedArchiveId === null || result.archiveId === expectedArchiveId)) ||
+                ((result.provenance !== null) !== (identified && expectedSource !== null))) {
+                throw new ArchiveServiceError('invalid_backend_response');
+            }
+            return result;
+        },
         async messages(destination, archiveId, { cursor = null, limit = 100 } = {}) {
             if (!Number.isInteger(limit) || limit < 1 || limit > 500) throw new ArchiveServiceError('invalid_limit');
             const result = identity(await request('messages', [approvedPath(destination), '--limit', String(limit),
