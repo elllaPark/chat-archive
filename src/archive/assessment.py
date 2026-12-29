@@ -1,5 +1,6 @@
 """Observe archive availability without creating, recovering or modifying files."""
 
+import ntpath
 import os
 import re
 import sqlite3
@@ -24,6 +25,25 @@ def _absolute(value):
     if not isinstance(value, (str, Path)) or '\0' in str(value) or not Path(value).is_absolute():
         raise RequestError('invalid_arguments')
     return Path(value)
+
+
+def _paths_match(recorded, expected, *, paths=os.path):
+    """Compare recorded paths, resolving existing Windows 8.3 aliases if needed.
+
+    Canonical matches work even after the source is removed. Only a Windows
+    mismatch queries directory metadata; source file contents are never opened.
+    Unresolvable aliases remain unmatched rather than guessing their long names.
+    """
+    def key(value):
+        return paths.normcase(paths.normpath(str(value)))
+    if key(recorded) == key(expected):
+        return True
+    if paths is not ntpath:
+        return False
+    try:
+        return key(recorded) == key(paths.realpath(str(expected), strict=True))
+    except (OSError, ValueError, RuntimeError):
+        return False
 
 
 def _snapshot(database):
@@ -67,13 +87,11 @@ def _observe(root, expected_id, expected_source):
             raise ArchiveInspectionError('integrity_issue', 'invalid_metadata', 'Invalid recorded roots')
         provenance = None
         if expected_source is not None:
-            # Compare recorded canonical paths without opening the source export.
-            # These booleans are not unique proof of a controller attempt.
+            # Node can retain Windows short names that Python resolved on import.
+            # Path evidence still is not unique proof of a controller attempt.
             provenance = {
-                'sourceMatches': os.path.normcase(os.path.normpath(job['source_root'])) ==
-                                 os.path.normcase(os.path.normpath(str(expected_source))),
-                'destinationMatches': os.path.normcase(os.path.normpath(job['destination_root'])) ==
-                                      os.path.normcase(os.path.normpath(str(root))),
+                'sourceMatches': _paths_match(job['source_root'], expected_source),
+                'destinationMatches': _paths_match(job['destination_root'], root),
             }
         if job['state'] != 'completed':
             result = _result('incomplete', 'import_incomplete', archive_id, provenance=provenance)

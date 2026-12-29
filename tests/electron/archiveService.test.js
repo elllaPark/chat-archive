@@ -152,7 +152,8 @@ test('real Python import/inspect/pages/body/resume round trip', async t => {
     const created = await service.importArchive(source, destination);
     assert.equal(created.messageCount, 4);
     assert.deepEqual(await service.inspect(destination), created);
-    // The controller stores realpath values; macOS /var is an alias of /private/var.
+    // Exercise the controller's non-native realpath spelling: Windows may retain
+    // 8.3 names here that Python expanded; macOS /var still needs canonical input.
     assert.deepEqual(await service.assess(destination, { expectedArchiveId: created.archiveId,
         expectedSource: fs.realpathSync(source) }), {
         state: 'ready', reason: 'inspection_passed', archiveId: created.archiveId,
