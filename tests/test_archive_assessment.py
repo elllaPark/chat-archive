@@ -1,7 +1,9 @@
 """Synthetic-only assessment fixtures: observing must not become recovery."""
 
 import json
+import ntpath
 import os
+import posixpath
 import shutil
 import sqlite3
 import subprocess
@@ -17,6 +19,35 @@ sys.path.insert(0, str(ROOT / 'src'))
 from archive import assess_archive, import_managed_archive, inspect_archive
 from archive import assessment
 from archive.protocol import ASSESSMENT_BYTES, RequestError
+
+
+class RecordedPathComparisonTests(unittest.TestCase):
+    def test_windows_lexical_match_needs_no_source_access(self):
+        with patch.object(ntpath, 'realpath', side_effect=AssertionError('no filesystem access')):
+            self.assertTrue(assessment._paths_match(r'C:\Users\Runner\Source',
+                            'c:/users/runner/source/', paths=ntpath))
+
+    def test_windows_short_alias_uses_os_resolution_not_string_guessing(self):
+        recorded = r'C:\Users\runneradmin\AppData\Local\Temp\source with spaces'
+        alias = r'C:\Users\RUNNER~1\AppData\Local\Temp\source with spaces'
+        with patch.object(ntpath, 'realpath', return_value=recorded) as resolve:
+            self.assertTrue(assessment._paths_match(recorded, alias, paths=ntpath))
+            resolve.assert_called_once_with(alias, strict=True)
+        with patch.object(ntpath, 'realpath', return_value=r'C:\Users\someone-else\source'):
+            self.assertFalse(assessment._paths_match(recorded, alias, paths=ntpath))
+
+    def test_missing_or_inaccessible_windows_alias_is_not_a_match(self):
+        for error in (FileNotFoundError(), PermissionError(), OSError(), ValueError(), RuntimeError()):
+            with self.subTest(error=type(error).__name__), \
+                    patch.object(ntpath, 'realpath', side_effect=error):
+                self.assertFalse(assessment._paths_match(r'C:\Users\Runner\source',
+                                 r'C:\Users\RUNNER~1\source', paths=ntpath))
+
+    def test_posix_case_and_aliases_are_not_guessed(self):
+        with patch.object(posixpath, 'realpath', side_effect=AssertionError('no fallback on POSIX')):
+            self.assertFalse(assessment._paths_match('/archive/Source', '/archive/source', paths=posixpath))
+            self.assertFalse(assessment._paths_match('/private/var/source', '/var/source', paths=posixpath))
+            self.assertTrue(assessment._paths_match('/archive/source', '/archive/./source/', paths=posixpath))
 
 
 class ArchiveAssessmentTests(unittest.TestCase):
@@ -77,6 +108,27 @@ class ArchiveAssessmentTests(unittest.TestCase):
         self.assertIsNone(result['summary'])
         self.assertIsNone(result['provenance'])
         self.assertEqual(inspect_archive(self.archive)['archiveId'], manifest['archiveId'])
+
+    @unittest.skipUnless(os.name == 'nt', 'requires Windows short-path API')
+    def test_actual_windows_short_source_alias_matches_recorded_long_path(self):
+        import ctypes
+        from ctypes import wintypes
+        self.create()
+        get_short = ctypes.WinDLL('kernel32', use_last_error=True).GetShortPathNameW
+        get_short.argtypes = [wintypes.LPCWSTR, wintypes.LPWSTR, wintypes.DWORD]
+        get_short.restype = wintypes.DWORD
+        length = get_short(str(self.source), None, 0)
+        if not length:
+            self.skipTest('short-path names unavailable on host volume')
+        buffer = ctypes.create_unicode_buffer(length)
+        written = get_short(str(self.source), buffer, length)
+        self.assertTrue(0 < written < length)
+        alias = buffer.value
+        if ntpath.normcase(alias) == ntpath.normcase(str(self.source)):
+            self.skipTest('host volume does not generate a distinct 8.3 alias')
+        result = self.check('ready', 'inspection_passed', expected_source=alias)
+        self.assertTrue(result['provenance']['sourceMatches'])
+        self.assertTrue(result['provenance']['destinationMatches'])
 
     def test_unavailable_and_non_archive_do_not_create_destination(self):
         self.check('location_unavailable', 'location_missing')
