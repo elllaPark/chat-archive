@@ -355,6 +355,45 @@ Queries still run the existing archive inspection, whose inventory/manifest
 memory and I/O costs are not eliminated by paged message reads. No measured
 20 GB performance or new native Windows/exFAT validation is claimed here.
 
+## Read-Only Archive Assessment (Backend Only)
+
+The trusted main-process service now provides
+`service.assess(destination, { expectedArchiveId, expectedSource })`. It is not
+exposed to the renderer or connected to startup/reconnect controls yet.
+
+```bash
+PYTHONPATH=src python3 -m archive --machine assess /absolute/archive
+PYTHONPATH=src python3 -m archive --machine assess /absolute/archive --expected-archive-id=ARCHIVE_ID --expected-source /canonical/recorded/source
+```
+
+The protocol v1 response is capped at 4 KiB including its envelope/newline.
+Results have `state`, `reason`, `archiveId`, `summary`, and `provenance` fields.
+Expected observations (including unavailable or unhealthy archives) use exit 0;
+invalid requests and runtime/transport failures remain errors. States are `ready`,
+`location_unavailable`, `unsupported`, `incomplete`, `identity_mismatch`,
+`integrity_issue`, and `check_failed`. Only ready results include counts.
+No private paths, filenames, export contents or exception text are returned.
+
+Assessment never imports, repairs, migrates, creates a lock, or updates a registry.
+It uses immutable read-only SQLite, refuses nonempty WAL/rollback journals, and
+rechecks database identity/size/mtime and journals after inspection. This avoids
+sidecar/recovery writes; it is not a lock or an adversarial snapshot guarantee.
+Ordinary readiness checks verify completion, manifest agreement and original-file
+existence/sizes, not full SHA-256 integrity. Same-size content changes require
+the existing explicit `inspect --verify-files` check to detect.
+
+Optional expected-source input should be the canonical absolute path recorded by
+main, not an alias such as macOS `/var` for `/private/var`. On Windows, a lexical
+mismatch is rechecked with OS realpath resolution for an existing 8.3 short-name
+alias. This fallback queries directory metadata only, never source file contents.
+Missing or inaccessible noncanonical aliases remain unmatched. Canonical lexical
+matches need no source access, so assessment still works after source removal.
+`provenance` contains only source/destination path-match booleans when requested
+for a recognized ready/incomplete archive. Matching paths are not unique proof of
+an import attempt and do not authorize registration or resume. Pending records
+currently lack a controller-attempt token in the backend; automatic promotion is
+not implemented. See `docs/plans/archive-status-and-recovery.md` for next steps.
+
 ## Desktop Verification
 
 ```bash

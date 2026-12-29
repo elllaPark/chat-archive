@@ -4,7 +4,8 @@ import argparse
 import json
 import sys
 
-from .protocol import (BODY_RESPONSE_BYTES, PAGE_BYTES, RequestError, encode, envelope)
+from .protocol import (ASSESSMENT_BYTES, BODY_RESPONSE_BYTES, PAGE_BYTES, RequestError, encode, envelope)
+from .assessment import assess_archive
 from .queries import message_body, message_page
 
 from .managed import import_managed_archive, inspect_archive
@@ -25,7 +26,7 @@ def main():
             raise
         # Exception strings can contain paths, sender names or raw export text.
         command = next((arg for arg in sys.argv[1:] if arg in
-                        ('runtime', 'import', 'resume', 'inspect', 'messages', 'body')), command)
+                        ('runtime', 'import', 'resume', 'inspect', 'assess', 'messages', 'body')), command)
         code = exc.code if isinstance(exc, RequestError) else 'archive_operation_failed'
         sys.stdout.buffer.write(encode(envelope(command, error=code)))
         return 1
@@ -44,6 +45,10 @@ def _run(machine):
     inspect = commands.add_parser('inspect')
     inspect.add_argument('destination')
     inspect.add_argument('--verify-files', action='store_true')
+    assess = commands.add_parser('assess')
+    assess.add_argument('destination')
+    assess.add_argument('--expected-archive-id')
+    assess.add_argument('--expected-source')
     commands.add_parser('runtime')
     page = commands.add_parser('messages')
     page.add_argument('destination')
@@ -62,6 +67,9 @@ def _run(machine):
         result = message_page(args.destination, cursor=args.cursor, limit=args.limit)
     elif args.command == 'body':
         result = message_body(args.destination, args.message_id, cursor=args.cursor)
+    elif args.command == 'assess':
+        result = assess_archive(args.destination, expected_archive_id=args.expected_archive_id,
+                                expected_source=args.expected_source)
     elif args.command == 'inspect':
         result = inspect_archive(args.destination, verify_files=args.verify_files)
     else:
@@ -72,7 +80,8 @@ def _run(machine):
         result = {key: result[key] for key in ('archiveId', 'messageCount', 'assetCount', 'fileCount')}
     if machine:
         data = encode(envelope(args.command, result))
-        cap = BODY_RESPONSE_BYTES if args.command == 'body' else PAGE_BYTES
+        cap = (ASSESSMENT_BYTES if args.command == 'assess' else
+               BODY_RESPONSE_BYTES if args.command == 'body' else PAGE_BYTES)
         if len(data) > cap:
             raise RequestError('response_too_large')
         sys.stdout.buffer.write(data)
