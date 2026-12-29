@@ -382,9 +382,12 @@ Ordinary readiness checks verify completion, manifest agreement and original-fil
 existence/sizes, not full SHA-256 integrity. Same-size content changes require
 the existing explicit `inspect --verify-files` check to detect.
 
-Optional expected-source input must be the canonical absolute path recorded by
-main, not an alias such as macOS `/var` for `/private/var`. Source contents are not
-opened, so a completed archive can be assessed after the source is removed.
+Optional expected-source input should be the canonical absolute path recorded by
+main, not an alias such as macOS `/var` for `/private/var`. On Windows, a lexical
+mismatch is rechecked with OS realpath resolution for an existing 8.3 short-name
+alias. This fallback queries directory metadata only, never source file contents.
+Missing or inaccessible noncanonical aliases remain unmatched. Canonical lexical
+matches need no source access, so assessment still works after source removal.
 `provenance` contains only source/destination path-match booleans when requested
 for a recognized ready/incomplete archive. Matching paths are not unique proof of
 an import attempt and do not authorize registration or resume. Pending records

@@ -94,8 +94,10 @@ See `docs/plans/electron-import-integration.md` for protocol limits and mileston
 Read-only `service.assess(destination, { expectedArchiveId, expectedSource })`
 and Python `--machine assess` are backend-only; no renderer IPC is added yet.
 See `docs/plans/archive-status-and-recovery.md` for its fixed 4 KiB response,
-typed observations and non-writing SQLite policy. Expected source paths must
-be canonical recorded paths; provenance booleans are not authority to resume
+typed observations and non-writing SQLite policy. Prefer canonical recorded
+source paths. Windows-only mismatch fallback may resolve existing 8.3 aliases
+using directory metadata, never source contents; unresolved aliases stay unmatched.
+Canonical lexical matches require no source access. Provenance booleans are not authority to resume
 or promote a pending import. Do not auto-repair, recreate missing destinations,
 or equate ordinary existence/size readiness with full hash verification.
 Never expose executable settings, arbitrary paths, SQL, or the adapter itself to

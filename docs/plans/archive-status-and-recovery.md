@@ -273,6 +273,56 @@ removable-drive durability as separate follow-ups.
 
 ## Implementation log
 
+### Windows provenance comparison fix plan
+
+- Goal: fix sourceMatches=false in both Windows Node round-trip CI jobs for
+  a10f15d (run 52058411505), while archive readiness itself passed.
+- Branch: fix/windows-assessment-paths from unmerged feature/archive-assessment.
+  Keep this fix separable; do not branch from main and lose milestone 1.
+- Plan/approach: retain lexical normcase/normpath comparison first. On Windows
+  only, if it differs, use Python os.path.realpath(expected, strict=True) and
+  compare its canonical result with the recorded path. Catch resolution errors
+  and return false. Never infer a long name by replacing ~1 text.
+- Why: Python inventory Path.resolve expands Windows MS-DOS 8.3 aliases; Node's
+  non-native realpathSync walks symlinks but preserves ordinary path segments.
+  GitHub runner temporary roots can use short names. Current normpath/normcase
+  cannot expand them. This mechanism explains the Windows-only source mismatch;
+  exact private runner paths were not logged. Add a native short-path fixture to
+  verify the mechanism on Windows rather than claim a host-only reproduction.
+- Contract clarification: source contents are never opened. The Windows fallback
+  may query source directory metadata to resolve an existing alias; canonical
+  lexical matches do not need source access. Missing/inaccessible noncanonical
+  aliases remain unmatched. No source writes, schema/protocol or UI changes.
+- Alternatives: change only the test to native realpath (leaves existing picker
+  records affected); always resolve every source (adds unnecessary I/O and breaks
+  offline expectations); guess 8.3 names or strip arbitrary prefixes (unsafe).
+- Expected files: assessment.py, test_archive_assessment.py, Node round-trip test
+  comments/coverage, README.md, AGENTS.md and this plan. Controller/registry and
+  wire shape remain unchanged.
+- Verification: lexical matches without filesystem calls, Windows 8.3 fallback,
+  different directories, missing/permission failures, unchanged archive snapshots,
+  real Windows GetShortPathNameW fixture when supported, Python/Node regressions
+  and diff check. Native Windows result requires a later authorized push.
+- References: https://docs.python.org/3/library/os.path.html#os.path.realpath
+  and the installed Node 24 fs.realpathSync implementation (symlink walk).
+- Changes made: assessment.py now uses a lexical-first _paths_match helper with
+  strict Windows realpath fallback. Python tests cover matching/mismatching aliases,
+  unavailable metadata, no-access canonical matches and unchanged POSIX behavior.
+  A Windows-only GetShortPathNameW fixture exercises an actual alias when the
+  host volume supports one. The Node round-trip still uses the controller's
+  non-native fs.realpathSync input, not a test-only native-path workaround.
+- Verification: python3 -m unittest discover: 122 tests, 120 passed, 2 skipped
+  (Windows API fixture on macOS; existing case-distinct filename limitation).
+  npm test on Node 24: all 24 passed. git diff --check passed. README/AGENTS
+  clarify directory-metadata-only fallback and missing-alias behavior. No archive,
+  registry or schema writes added; no commit/push or new remote CI run yet.
+- Risks/follow-ups: run the unchanged Node round-trip and native alias fixture in
+  Windows CI. No actual runner source strings were published, so 8.3 expansion is
+  the source-level mechanism addressed here, not a claim of logging the precise
+  prior runner alias. Noncanonical offline aliases remain false by design; lexical
+  canonical matches still work after source removal. Source matching is evidence,
+  never authority for automatic recovery or promotion.
+
 ### Milestone 1 contract (feature/archive-assessment)
 
 - Goal/plan: add read-only Python `assess` and its trusted main-process adapter,
