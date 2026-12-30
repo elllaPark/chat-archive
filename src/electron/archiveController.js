@@ -6,17 +6,20 @@ const path = require('node:path');
 const { randomUUID } = require('node:crypto');
 const { ArchiveServiceError } = require('./archiveService');
 const { validId } = require('./archiveRegistry');
+const { createArchiveAvailability } = require('./archiveAvailability');
 const safeCodes = new Set(['runtime_unavailable', 'unsupported_python', 'backend_timeout',
     'invalid_backend_response', 'archive_operation_failed', 'archive_identity_mismatch',
     'invalid_cursor', 'invalid_limit', 'message_not_found', 'response_too_large',
     'diagnostics_too_large', 'registry_unavailable', 'registry_save_failed',
     'invalid_request', 'archive_not_found', 'legacy_reimport_required', 'import_busy',
-    'source_destination_overlap', 'folder_unavailable']);
+    'source_destination_overlap', 'folder_unavailable', 'archive_not_ready']);
 const safeCode = error => safeCodes.has(error?.code) ? error.code : 'archive_operation_failed';
 
-function createArchiveController({ service, registry, dialog, notify = () => {} }) {
+function createArchiveController({ service, registry, dialog, notify = () => {}, notifyAvailability = () => {} }) {
     let busy = false;
     let status = { phase: 'idle', busy: false };
+    const availability = createArchiveAvailability({ service, registry,
+        notify: notifyAvailability, isBusy: () => busy });
     function publish(phase, details = {}) {
         status = { phase, busy, ...details };
         notify(status);
@@ -30,14 +33,14 @@ function createArchiveController({ service, registry, dialog, notify = () => {} 
     }
     function publicEntry(item) {
         return { archiveId: item.archiveId, label: item.label, kind: 'managed',
-            messageCount: item.messageCount, state: 'ready' };
+            messageCount: item.messageCount, ...availability.observe(item) };
     }
     async function operation(work) {
         if (busy) throw new ArchiveServiceError('import_busy');
         busy = true;
-        try { return await work(); }
+        try { await availability.idle(); return await work(); }
         catch (error) { publish('failed', { error: safeCode(error) }); throw error; }
-        finally { busy = false; status = { ...status, busy: false }; notify(status); }
+        finally { busy = false; status = { ...status, busy: false }; notify(status); availability.resume(); }
     }
     async function executeAttempt(attempt) {
         publish('importing', { jobId: attempt.id });
@@ -69,10 +72,12 @@ function createArchiveController({ service, registry, dialog, notify = () => {} 
         getStatus: () => ({ ...status, busy }),
         list() {
             const data = registry.load();
-            return { archives: [...data.archives.map(publicEntry), ...registry.legacy()],
+            availability.start(data.archives);
+            return { revision: availability.revision(), archives: [...data.archives.map(publicEntry), ...registry.legacy()],
                 pending: data.pending.map(item => ({ id: item.id, label: item.label,
                     state: busy && status.jobId === item.id ? 'running' : item.state })) };
         },
+        check(id) { managed(id); return availability.check(id); },
         add(owner) {
             return operation(async () => {
                 publish('selecting');
@@ -112,15 +117,20 @@ function createArchiveController({ service, registry, dialog, notify = () => {} 
         },
         async open(id) {
             const item = managed(id);
-            const summary = await service.inspect(item.destination);
-            if (summary.archiveId !== id) throw new ArchiveServiceError('archive_identity_mismatch');
+            const summary = await availability.ready(id);
+            if (managed(id).destination !== item.destination) throw new ArchiveServiceError('archive_not_ready');
             return { ...publicEntry(item), ...summary };
         },
-        messages(id, cursor) { const item = managed(id); return service.messages(item.destination, id, { cursor, limit: 100 }); },
-        body(id, messageId, cursor) { const item = managed(id); return service.messageBody(item.destination, id, messageId, { cursor }); },
+        async messages(id, cursor) { const item = managed(id); await availability.ready(id);
+            if (managed(id).destination !== item.destination) throw new ArchiveServiceError('archive_not_ready');
+            return service.messages(item.destination, id, { cursor, limit: 100 }); },
+        async body(id, messageId, cursor) { const item = managed(id); await availability.ready(id);
+            if (managed(id).destination !== item.destination) throw new ArchiveServiceError('archive_not_ready');
+            return service.messageBody(item.destination, id, messageId, { cursor }); },
         forget(id) {
             managed(id);
             registry.update(data => { data.archives = data.archives.filter(item => item.archiveId !== id); });
+            availability.sync(registry.load().archives);
             return { forgotten: true };
         },
     };
@@ -131,6 +141,7 @@ function installArchiveIPC({ ipcMain, controller, getWindow, indexURL }) {
         'archives:list': [0, () => controller.list()],
         'archives:add': [0, () => controller.add(getWindow())],
         'archives:status': [0, () => controller.getStatus()],
+        'archives:check': [1, id => controller.check(id)],
         'archives:resume': [1, id => controller.resume(id)],
         'archives:open': [1, id => controller.open(id)],
         'archives:forget': [1, id => controller.forget(id)],

@@ -1,5 +1,94 @@
 # Archive Status And Recovery
 
+## Milestone 2 implementation contract (2026-12-29)
+
+### Goal
+Show current archive availability at startup without changing stored associations
+or archive contents. Branch: feature/archive-status-ui; base: main e1ab836.
+
+### Plan
+Add a main-only session observation queue, wire ID-only checking and sanitized
+change notifications, then render availability and test startup/retry/races.
+Expected files: src/electron/archiveAvailability.js (new), archiveController.js,
+main.js, preload.js; src/renderer/handleArchive.js, index.html, style.css;
+tests/electron/archiveController.test.js, tests/smoke/electron-import.cjs;
+README.md, AGENTS.md and this planning document. No Python/schema changes.
+
+### Approach
+- The first list returns unchecked records and schedules one assessment at a
+  time. Selecting a record prioritizes it over other queued records. Repeated
+  requests share an active/queued check; explicit recheck refreshes a terminal
+  observation. List reads do not repeatedly retry failed observations.
+- Observations/revision numbers live only in main-process memory. List results
+  carry a revision; availability events carry only the revision. Registry paths
+  never cross IPC. Removed or replaced associations invalidate late results.
+- Imports wait for an active assessment and pause further queued assessments.
+  No startup retry, recovery, relocation, promotion, deletion or registry write.
+- Opening/messages/body require a ready observation; actual message/body reads
+  retain their existing backend validation. Ready is inspection/size readiness,
+  not full hash verification. Runtime/transport failures are check_failed, not
+  evidence of corruption. No filesystem watcher or periodic polling in this slice.
+- UI shows unchecked/checking/ready and all negative observations, with a selected
+  archive recheck icon. Blocked records keep their association and can be forgotten
+  without deleting files. Pending and legacy records retain their existing flows.
+  Selection/check changes invalidate message/body requests and stale list replies;
+  unrelated background checks must not clear the current chat. Read failures clear
+  stale content and request a fresh assessment without an automatic retry loop.
+
+### Why this approach
+Reuse the bounded read-only assessment adapter and narrow IPC. A serial queue
+limits disk/process contention, while session state avoids persisting transient
+external-drive failures. A separate small queue module keeps import orchestration
+and renderer DOM code focused on their existing responsibilities.
+
+### Alternatives considered
+- Parallel checks: faster on small sets, but compete for removable-drive I/O and
+  subprocess resources. Defer until measured need.
+- Persist availability or auto-repair on startup: can turn a temporary disconnect
+  into stale truth or writes. Keep association and observation separate.
+
+### Changes made
+Added a separate archiveAvailability.js queue and integrated it in the controller,
+main and preload. Added selected-state rendering/recheck and stale list/page/body
+guards in renderer JS/HTML/CSS. Extended controller and desktop smoke coverage;
+updated README/AGENTS. No Python, registry schema or dependency changes.
+
+### Verification
+Controller tests: initial state, serial priority/deduplication, import exclusion,
+sanitized failures, explicit retry, unchanged registry bytes and stale results.
+IPC/preload tests: main-frame/ID-only authority and subscription cleanup.
+Native Electron smoke: existing import/paging/body/source-independent restart plus
+offline startup, restored-location recheck, blocked chat and desktop/narrow layouts
+using only synthetic temporary data. Run Python/Node regressions and diff checks.
+
+### Risks / follow-ups
+Assessment scans the inventory, may time out on large archives and is not a lock
+against external modification. No 20 GB, Windows GUI, exFAT or power-loss claim.
+Reconnect, pending reconciliation, hash auditing and cancellation stay deferred.
+
+### Milestone 2 implementation log
+- Added the session-only queue, startup/on-demand ordering, active request sharing,
+  association generation checks and import exclusion. Controller open/page/body
+  operations require readiness; the backend still validates actual reads.
+- Added revision-only notifications and a registered-ID check API, under the
+  existing sender/frame/argument-count restrictions. No raw-path renderer API.
+- Added text availability labels, recheck/forget controls for blocked records,
+  stale list/page/body guards and clearing on a removed association. Background
+  observations for other records do not reset the current chat.
+- Synthetic controller tests verify serial selection priority, retry, every
+  negative outcome, unchanged registry bytes, import exclusion and invalidation.
+- Python regression: 122 tests, 120 passed, 2 platform/filesystem skips. Node 24:
+  28 tests passed. Native macOS Electron smoke passed with 205 synthetic messages,
+  source-independent restart, offline/restored location and mid-read disconnect.
+  Reversed startup replies and injected blocked states exercise renderer races
+  without corrupting archives. Native dialogs remain mocked. An intermediate test
+  used a nonexistent ElectronApplication wait helper; corrected to the supported
+  page wait plus main-process assertion before the successful rerun.
+- Desktop and 420px narrow screenshots were inspected: status text, controls and
+  messages fit without horizontal overflow. No personal exports/userData used.
+- No commit, push or new remote CI run requested. Native Windows GUI, real
+  removable drives, 20 GB performance and power-loss behavior remain unverified.
+
 ## Goal
 
 Make registered archives and interrupted imports understandable and recoverable
@@ -202,7 +291,7 @@ Future implementation, subject to focused inspection:
 - [x] Write this plan before implementation.
 - [x] Milestone 1: specify/test typed assessment and pending provenance; add the
   read-only backend command and adapter without reconnect or recovery writes.
-- [ ] Milestone 2: add session observations, queued startup/on-demand checks and
+- [x] Milestone 2: add session observations, queued startup/on-demand checks and
   UI states. Preserve unchanged associations on any check failure.
 - [ ] Milestone 3: add confirmed completed-archive reconnect with exact ID checks,
   atomic association update, serialization and stale-page invalidation.

@@ -123,11 +123,86 @@ const ROOT = path.resolve(__dirname, '../..');
         await page.getByRole('button', { name: 'Next page', exact: true }).click();
         await page.waitForFunction(() => document.querySelector('.chat-box').getAttribute('aria-busy') === 'true');
         await page.getByRole('button', { name: 'Old cache Reimport required' }).click();
-        await page.waitForFunction(() => document.getElementById('status').textContent.includes('legacy cache'));
+        await page.waitForFunction(() => document.getElementById('status').textContent === 'Reimport required');
         await app.evaluate(() => global.__smokePageReply({ ok: true, value: { messages: [{ id: 999, sender: 'STALE_PAGE',
             timestamp: null, type: 'text', content: 'STALE_PAGE', contentTruncated: false }], nextCursor: null } }));
         assert.equal(await page.locator('.message').count(), 0);
         assert.equal(fs.existsSync(path.join(saved.destination, 'archive.sqlite')), true);
+        // Startup on a disconnected location must preserve the association and
+        // block the chat. Restoring it is not relocation: recheck the saved path.
+        await app.close(); app = null;
+        const registryPath = path.join(userData, 'archive-registry.json');
+        const registryBefore = fs.readFileSync(registryPath);
+        const parked = path.join(parent, 'temporarily-offline');
+        fs.renameSync(saved.destination, parked);
+        page = await launch();
+        await page.waitForFunction(() => document.querySelector('.archive-entry[data-state="location_unavailable"]'));
+        assert.equal(await page.locator('.message').count(), 0);
+        assert.equal(await page.locator('#nextPage').isDisabled(), true);
+        assert.equal(await page.locator('#forgetArchive').isEnabled(), true);
+        assert.equal(await page.locator('#checkArchive').isEnabled(), true);
+        assert.ok((await page.locator('#status').textContent()).includes('Location unavailable'));
+        await page.screenshot({ path: path.join(artifacts, 'unavailable-desktop.png') });
+        await app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0].setSize(420, 760));
+        await page.screenshot({ path: path.join(artifacts, 'unavailable-narrow.png') });
+        assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth), true);
+        assert.deepEqual(fs.readFileSync(registryPath), registryBefore);
+        fs.renameSync(parked, saved.destination);
+        await page.getByRole('button', { name: 'Check archive status' }).click();
+        await page.waitForFunction(() => document.querySelectorAll('.message').length === 100);
+        assert.equal(await page.locator('.archive-entry[data-state="ready"]').count(), 1);
+        assert.deepEqual(fs.readFileSync(registryPath), registryBefore);
+        // A drive disappearing after a successful check is found by the existing
+        // backend page validation; stale content must be cleared, not cached.
+        fs.renameSync(saved.destination, parked);
+        await page.getByRole('button', { name: 'Next page', exact: true }).click();
+        await page.waitForFunction(() => document.querySelector('.archive-entry[data-state="location_unavailable"]'));
+        assert.equal(await page.locator('.message').count(), 0);
+        fs.renameSync(parked, saved.destination);
+        await page.getByRole('button', { name: 'Check archive status' }).click();
+        await page.waitForFunction(() => document.querySelectorAll('.message').length === 100);
+        assert.deepEqual(fs.readFileSync(registryPath), registryBefore);
+        // Deliberately reverse startup list replies. A stale unchecked snapshot
+        // cannot replace ready or prevent startup from selecting the latest chat.
+        const snapshot = (await page.evaluate(() => window.archivesAPI.list())).value;
+        await app.evaluate(({ ipcMain }, snapshot) => {
+            global.__smokeList = { ...snapshot, revision: snapshot.revision + 1 };
+            let calls = 0;
+            ipcMain.removeHandler('archives:list');
+            ipcMain.handle('archives:list', () => {
+                if (++calls === 2) return new Promise(resolve => { global.__smokeListReply = resolve; });
+                return { ok: true, value: global.__smokeList };
+            });
+        }, snapshot);
+        await page.reload();
+        await page.waitForFunction(() => document.querySelector('.archive-entry[data-state="ready"]'));
+        assert.equal(await app.evaluate(() => typeof global.__smokeListReply), 'function');
+        await app.evaluate((_electron, snapshot) => global.__smokeListReply({ ok: true,
+            value: { ...snapshot, archives: snapshot.archives.map(entry => entry.kind === 'managed' ?
+                { ...entry, state: 'unchecked', reason: null } : entry) } }), snapshot);
+        await page.waitForFunction(() => document.querySelectorAll('.message').length === 100);
+        // These injected observations exercise every blocked UI state without
+        // damaging even synthetic archives. Backend classification has own tests.
+        for (const state of ['checking', 'identity_mismatch', 'unsupported', 'incomplete', 'integrity_issue', 'check_failed']) {
+            await app.evaluate(({ BrowserWindow }, state) => {
+                global.__smokeList.revision++;
+                global.__smokeList.archives = global.__smokeList.archives.map(entry => entry.kind === 'managed' ?
+                    { ...entry, state, reason: null } : entry);
+                BrowserWindow.getAllWindows()[0].webContents.send('archives:availability', { revision: global.__smokeList.revision });
+            }, state);
+            await page.waitForFunction(state => document.querySelector(`.archive-entry[data-state="${state}"]`), state);
+            assert.equal(await page.locator('.message').count(), 0);
+            assert.equal(await page.locator('#nextPage').isDisabled(), true);
+            assert.equal(await page.locator('#checkArchive').isDisabled(), state === 'checking');
+        }
+        await app.evaluate(({ BrowserWindow }) => {
+            global.__smokeList.revision++;
+            global.__smokeList.archives = global.__smokeList.archives.filter(entry => entry.kind !== 'managed');
+            BrowserWindow.getAllWindows()[0].webContents.send('archives:availability', { revision: global.__smokeList.revision });
+        });
+        await page.waitForFunction(() => document.getElementById('archiveTitle').textContent === 'Chat');
+        assert.equal(await page.locator('#checkArchive').isDisabled(), true);
+        assert.equal(await page.locator('.message').count(), 0);
         assert.deepEqual(rendererErrors, []);
         console.log(JSON.stringify({ result: 'passed', messages: 205, screenshots: artifacts }));
     } finally {

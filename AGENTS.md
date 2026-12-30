@@ -4,13 +4,9 @@
 
 This is a local Electron desktop app for archiving exported KakaoTalk chat data. Python parses TXT/CSV transcripts into a verified managed archive (original files plus SQLite), and a sandboxed Electron renderer displays bounded chat pages.
 
-Treat this directory as the project root:
+Treat the directory containing this file as the project root.
 
-```text
-/path/to/user/my-electron-app
-```
-
-Do not touch unrelated files outside this project. The parent `/path/to/user` directory may also be a Git repository, but this app has its own nested Git repo.
+Do not touch unrelated files outside this project. A parent directory may also be a Git repository, but this app has its own nested Git repo.
 
 ## Project Structure
 
@@ -92,7 +88,13 @@ The adapter is now connected through scoped main-frame-only IPC. Keep manual CLI
 `python3 -m archive --machine ...` opts into protocol v1 (set PYTHONPATH=src).
 See `docs/plans/electron-import-integration.md` for protocol limits and milestones.
 Read-only `service.assess(destination, { expectedArchiveId, expectedSource })`
-and Python `--machine assess` are backend-only; no renderer IPC is added yet.
+and Python `--machine assess` remain main/backend-only path APIs. Session-only
+availability uses archiveAvailability.js: one startup assessment at a time,
+selected archive priority, import exclusion and stale-association invalidation.
+Renderer gets states/revision from list(), revision-only onAvailability events,
+and ID-only check(). Never persist transient observations or automatically retry
+imports. Only ready observations may open; message/body reads still validate the
+archive. Failed reads clear stale content and recheck without auto-reopening.
 See `docs/plans/archive-status-and-recovery.md` for its fixed 4 KiB response,
 typed observations and non-writing SQLite policy. Prefer canonical recorded
 source paths. Windows-only mismatch fallback may resolve existing 8.3 aliases
@@ -184,7 +186,7 @@ Ignored/generated items include:
 
 - Drag/drop is intentionally not connected yet; never restore renderer-side `File.path` or arbitrary path IPC.
 - Media files are not yet linked to `"Photo"` or `"Video"` messages.
-- Relocation, richer startup reconciliation, search/date navigation, progress and cooperative cancellation remain pending.
+- Relocation, pending-attempt reconciliation, search/date navigation, progress and cooperative cancellation remain pending.
 - Automated Python and adapter tests exist; native GUI workflows still need separate verification.
 
 ## Verification Checklist
