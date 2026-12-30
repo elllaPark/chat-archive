@@ -1,5 +1,184 @@
 # Archive Status And Recovery
 
+## Milestone 3: completed-archive reconnect contract
+
+### Goal
+Let the user reconnect an existing registered archive to a chosen completed copy
+at another location, without reimporting, copying, repairing or deleting files.
+Planning only on feature/archive-reconnect, based on cleaned main 809732b.
+Older SHA references below describe historical runs before the privacy rewrite;
+they are not current branch tips. Do not reintroduce private paths in examples.
+
+### Problem
+A moved archive remains registered at its old location. Recheck cannot update
+that association, even when the user has a valid completed copy elsewhere.
+
+### Current behavior
+Milestones 1 and 2 are implemented: a bounded read-only Python assessment,
+session-only serial checks, selected-record priority, ID-only check IPC, and UI
+availability labels. Import waits for active assessment and pauses the queue.
+Registry v1 uses synchronous load/change/atomic save. It has no generation token
+or path-conflict helper. Availability currently invalidates records by ID/path,
+which alone cannot detect an old-path -> new-path -> old-path (ABA) change.
+There is no reconnect API, picker, confirmation flow or mutation lifecycle yet.
+
+### Plan
+1. Add focused tests for registered-ID authorization, mutation exclusion and
+   candidate validation before writing the reconnect controller method.
+2. Implement picker -> canonical candidate -> read-only assessment -> native
+   confirmation -> revalidation -> atomic association update.
+3. Wire narrow IPC/preload and selected-archive UI; invalidate old reads and
+   reload only the successfully reconnected, still-selected archive.
+4. Run synthetic controller/adapter regressions and native desktop smoke tests.
+Expected implementation files: src/electron/archiveController.js,
+archiveAvailability.js, preload.js, main.js if lifecycle wiring is needed;
+src/renderer/handleArchive.js, index.html, style.css; controller and desktop smoke
+tests; README.md, AGENTS.md and this plan. A registry helper may be added in
+archiveRegistry.js only if it removes duplicated transactional checks. Reuse
+archiveService.assess; no Python/protocol/schema/dependency changes are planned.
+This planning task changes only this document.
+
+### Proposed approach
+#### Authority and eligibility
+- Add archivesAPI.reconnect(archiveId), taking exactly one registered managed ID.
+  Keep existing sender/main-frame/URL checks. Reject paths, extra arguments,
+  unknown IDs and legacy/pending IDs before opening a dialog. Main owns all paths.
+- Offer a Locate archive icon for a selected managed entry with a terminal
+  observation, including ready (explicit choice of another copy). Disable during
+  unchecked/checking or any exclusive mutation. No reconnect for legacy/pending.
+  Labels/tooltips must distinguish this from Recheck and Import.
+- Select the archive root containing archive.sqlite and manifest.json, not the
+  original export or a parent storage directory. Require an existing directory;
+  canonicalize with native fs.realpathSync for comparisons and display the actual
+  resolved choice in the main-owned confirmation. Never create a missing folder.
+- Same canonical destination is a no-op, not a registry rewrite. Request a fresh
+  normal observation so an unplugged/restored location can recover its UI state.
+
+#### Candidate and confirmation
+- Assess with expectedArchiveId equal to the registered ID. Accept only ready
+  plus exact identity and validated summary. Missing/inaccessible, mismatched,
+  unsupported, incomplete, integrity-issue and failed checks never authorize save.
+- Reject a candidate equal to or nested within/containing another registered
+  destination or pending destination. Resolve existing aliases for comparisons;
+  use platform-aware lexical comparison for offline paths. Unresolvable ambiguity
+  fails closed; do not infer identity from names, timestamps or folder similarity.
+- The source export is not needed. Same-ID copies require an explicit choice even
+  when the old location is still available. Equality is not proof of authenticity
+  or byte identity. Keep both copies untouched.
+- Native confirmation shows old and chosen locations and states that only the
+  saved association will change. Cancellation at either dialog changes nothing.
+- After confirmation, resolve the candidate again and reassess it read-only.
+  Reject a changed canonical target, identity, summary, association generation,
+  removed entry or new conflict. Re-read the registry inside the synchronous
+  update callback before saving; never overwrite a stale snapshot.
+
+#### Serialization, persistence and observations
+- Extend the existing exclusive-operation guard to cover add/resume/reconnect
+  and forget conflicts. Reject a second mutation while one is pending; pause the
+  assessment queue and await its active task before candidate checks. Do not wait
+  on queued ready() while the queue is paused. Read-only lists remain available.
+- Do not label reconnect failures as failed imports or add pending import rows.
+  Define distinct selecting/checking/confirming/saving reconnect phases and safe
+  result/error codes before implementation. Mutation busy state must also protect
+  window closing; cancellation/failure must always release it and resume checks.
+- Save only destination and the freshly validated count summary. Preserve ID,
+  label, addedAt, unrelated/compatible metadata, other associations and pending
+  records. Keep registry version 1. Save failure retains the prior association.
+- On successful save increment an in-memory association generation, invalidate
+  observations and queued tasks for the old generation (including ABA), emit a
+  revision change and schedule a fresh selected-path check after releasing busy.
+  Do not transplant a candidate observation into an unrelated record.
+- Candidate failure leaves the old observation/association intact; expose the
+  sanitized failure separately, not as evidence the old archive is corrupt.
+
+#### Renderer and stale reads
+- Capture the selected ID and request generation at invocation. Invalidate page,
+  body and cursor state while reconnecting that selection; disable its reading
+  controls. Cancellation/failure may reopen the old entry only through its normal
+  readiness/read validation, never show a retained stale page as current.
+- After success refresh the list and open page 1 only if that ID is still selected
+  and its new observation is ready. If selection changed, do not steal focus.
+- Ignore old list/page/body replies after any reconnect generation change, even
+  when the ID and final path match their earlier values. Other archive checks
+  must not reset the current page. Preserve safe textContent rendering and caps.
+
+### Approach
+Reuse native dialogs, the existing assessment adapter, atomic registry update and
+session observations. Add the smallest shared mutation/generation mechanism needed
+for this workflow; keep pending recovery as milestone 4.
+
+### Why this approach
+The archive stays portable and source-independent. Only an explicit, validated
+user choice changes the association; the existing backend remains authoritative
+for file/database checks. No second SQLite reader or archive writer is introduced.
+
+### Alternatives considered
+1. Auto-scan drives or reconnect by matching labels: private, expensive and prone
+   to selecting another archive. Require a native picker and exact registered ID.
+2. Reimport or copy into a new archive: duplicates large media and changes identity
+   unnecessarily. Reuse the selected completed archive in place.
+3. Persist session generations or introduce a database registry: a schema migration
+   is unnecessary for in-process invalidation. External concurrent registry editing
+   is not supported by the single-instance app contract.
+
+### Decision log
+- Date: 2026-12-29 (local)
+- Decision: Same-ID completed-archive reconnect only, with native confirmation,
+  post-confirmation reassessment, atomic association update and generation guards.
+- Reason: Candidate selection, filesystem contents and async UI state can change
+  before save; no stale readiness result may authorize a different association.
+- Tradeoff: Two candidate assessments add inventory I/O; this still cannot provide
+  a filesystem lock or adversarial snapshot. Full hashing remains an explicit
+  separate check, not part of reconnect.
+
+### Implementation steps
+- [x] Inspect current plan, registry, controller, availability and preload.
+- [x] Record scope, rationale, alternatives, expected files and acceptance tests.
+- [ ] Specify narrow result/error/phase shapes and add focused failing tests.
+- [ ] Implement exclusive reconnect, candidate/conflict checks and atomic save.
+- [ ] Wire UI and generation-based stale response invalidation.
+- [ ] Complete regression/native smoke verification and record actual results.
+
+### Verification plan
+- Success: move a synthetic completed archive, remove its source, reconnect,
+  restart and page/read full messages through the new location. Assert original
+  and candidate file bytes are unchanged and registration metadata is preserved.
+- Non-writing outcomes: both cancellations, same-path/alias no-op, missing folder,
+  wrong ID, incomplete/unsupported/corrupt candidate, timeout/runtime failure,
+  missing original, conflicting archive/pending path and atomic save failure.
+  Assert old registry bytes remain identical and neither archive is modified.
+- Race tests: import/resume/reconnect/forget exclusion, background assessment drain,
+  association removal/change during confirmation, candidate replacement before
+  second check, new path conflict, ABA generation, late list/page/body responses,
+  selection change and queue resumption after every exit path.
+- IPC/privacy: reject forged windows/frames, malformed IDs, extra/path arguments;
+  no raw paths/diagnostics in public results/events, no private fixtures or logs.
+- Desktop/narrow: action enablement, visible busy/errors, cancellation, valid and
+  rejected reconnect, long label wrapping and no stale chat/body or focus theft.
+  Native picker/confirmation responses may be mocked; state this explicitly.
+- Run npm test (Node 24), python3 -m unittest discover, npm run test:desktop in a
+  GUI session, and git diff --check. Remote CI and real devices require actual runs.
+
+### Changes made
+Planning only: added this milestone 3 contract and distinguished the implemented
+milestone 2 baseline from the historical pre-milestone-1 notes below.
+
+### Verification
+Read current controller, registry, availability queue and preload against the
+existing plan. Runtime tests are not claimed for this documentation-only task.
+
+### Risks / follow-ups
+Candidate contents can change immediately after inspection; message/body reads
+must keep backend validation. No full SHA-256 guarantee, repair, source-path edit,
+unfinished-import relocation, archive discovery, media work or pending promotion.
+Windows GUI, case/alias behavior on real volumes, removable/exFAT drives, 20 GB
+performance and power-loss durability need separate measured verification.
+
+### Open questions
+No product decision blocks this slice. Implementation must settle exact safe phase
+and result codes in tests first. Stronger interprocess registry locking, hostile
+symlink races and authenticity between diverged same-ID copies remain out of scope.
+
 ## Milestone 2 implementation contract (2026-12-29)
 
 ### Goal
@@ -105,7 +284,11 @@ being told incorrectly that data was deleted or corrupted.
 
 ## Current behavior
 
-Baseline inspected before milestone 1, at main c59f3d4:
+Current baseline for milestone 3 is cleaned main 809732b: milestones 1 and 2
+are implemented as described in the contract above. The following is retained
+as historical context, not a description of the current controller.
+
+Baseline inspected before milestone 1, at historical main c59f3d4:
 
 - `archiveRegistry.js` stores version 1 associations and pending attempts in
   userData/archive-registry.json using atomic replacement. Invalid registries
