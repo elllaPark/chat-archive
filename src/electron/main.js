@@ -52,6 +52,11 @@ else {
                 if (mainWindow && !mainWindow.webContents.isDestroyed()) {
                     mainWindow.webContents.send('archives:import-status', status);
                 }
+            },
+            notifyAvailability: change => {
+                if (mainWindow && !mainWindow.webContents.isDestroyed()) {
+                    mainWindow.webContents.send('archives:availability', change);
+                }
             } });
         installArchiveIPC({ ipcMain, controller, getWindow: () => mainWindow, indexURL });
         createMainWindow();

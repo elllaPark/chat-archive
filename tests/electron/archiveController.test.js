@@ -22,12 +22,14 @@ function setup(t, options = {}) {
         importArchive: async (src, dest) => { calls.push(['import', src, dest]); return summary; },
         resume: async dest => { calls.push(['resume', dest]); return summary; },
         inspect: async dest => { calls.push(['inspect', dest]); return summary; },
+        assess: async (dest, options) => { calls.push(['assess', dest, options]);
+            return { state: 'ready', reason: 'inspection_passed', archiveId: summary.archiveId, summary, provenance: null }; },
         messages: async (...args) => { calls.push(['messages', ...args]); return { messages: [] }; },
         messageBody: async (...args) => { calls.push(['body', ...args]); return {}; },
         ...options.service };
     const dialog = { showOpenDialog: async () => ({ canceled: false, filePaths: [picks++ === 0 ? source : parent] }),
         showMessageBox: async () => ({ response: 0 }), ...options.dialog };
-    const controller = createArchiveController({ service, registry, dialog });
+    const controller = createArchiveController({ service, registry, dialog, notifyAvailability: options.notifyAvailability });
     return { root, source, parent, userData, registry, service, dialog, controller, summary, calls };
 }
 
@@ -153,6 +155,8 @@ test('IPC rejects other windows, child frames, URLs, malformed arguments and pat
     assert.equal((await handlers.get('archives:body')(event, 'x', -1, null)).ok, false);
     assert.equal((await handlers.get('archives:messages')(event, 'x', {})).ok, false);
     assert.equal((await handlers.get('archives:open')(event, '../escape')).ok, false);
+    assert.equal((await handlers.get('archives:check')(event, '/arbitrary')).ok, false);
+    assert.equal((await handlers.get('archives:check')(event, 'x', '/arbitrary')).ok, false);
     assert.equal(handlers.has('archives:addByPath'), false);
     assert.equal((await handlers.get('archives:list')(event)).ok, true);
 });
@@ -172,4 +176,111 @@ test('sandbox preload exposes no fs/raw IPC and removes its exact subscription',
     const unsubscribe = api.onImportStatus(value => { received = value; });
     listener({ privateEvent: true }, { phase: 'idle' });
     assert.equal(received.phase, 'idle'); unsubscribe(); assert.equal(removed, listener);
+    const stopAvailability = api.onAvailability(value => { received = value; });
+    listener({ privateEvent: true }, { revision: 2 });
+    assert.equal(received.revision, 2); stopAvailability(); assert.equal(removed, listener);
+    assert.equal(api.check('archive-one').name, 'archives:check');
+});
+
+const tick = () => new Promise(resolve => setImmediate(resolve));
+function register(env, ids = ['archive-one']) {
+    env.registry.update(data => {
+        data.archives = ids.map(archiveId => ({ ...env.summary, archiveId,
+            destination: path.join(env.parent, archiveId), label: archiveId, addedAt: new Date().toISOString() }));
+    });
+}
+function deferred() {
+    let resolve;
+    const promise = new Promise(done => { resolve = done; });
+    return { promise, resolve };
+}
+function ready(id) {
+    return { state: 'ready', reason: 'inspection_passed', archiveId: id,
+        summary: { archiveId: id, messageCount: 2, assetCount: 1, fileCount: 2 }, provenance: null };
+}
+
+test('startup checks are serial, selection is prioritized and repeated checks are shared', async t => {
+    const jobs = [], changes = [];
+    const env = setup(t, { notifyAvailability: change => changes.push(change), service: {
+        assess: (destination, { expectedArchiveId: id }) => {
+            const job = { id, ...deferred() }; jobs.push(job); return job.promise;
+        },
+    } });
+    register(env, ['one', 'two', 'three']);
+    const filename = path.join(env.userData, 'archive-registry.json'), before = fs.readFileSync(filename);
+    assert.deepEqual(env.controller.list().archives.map(item => item.state), ['unchecked', 'unchecked', 'unchecked']);
+    await tick(); assert.deepEqual(jobs.map(job => job.id), ['one']);
+    env.controller.check('three'); env.controller.check('three');
+    jobs[0].resolve(ready('one')); await tick();
+    assert.deepEqual(jobs.map(job => job.id), ['one', 'three']);
+    env.controller.check('three'); // Do not schedule a second active check.
+    jobs[1].resolve(ready('three')); await tick();
+    assert.deepEqual(jobs.map(job => job.id), ['one', 'three', 'two']);
+    jobs[2].resolve(ready('two')); await tick();
+    assert.ok(env.controller.list().archives.every(item => item.state === 'ready'));
+    assert.deepEqual(fs.readFileSync(filename), before);
+    assert.ok(changes.every(change => Object.keys(change).join() === 'revision'));
+    assert.ok(changes.every((change, index) => index === 0 || change.revision > changes[index - 1].revision));
+});
+
+test('negative observations retain associations, block reads and require explicit retry', async t => {
+    const env = setup(t); register(env);
+    const filename = path.join(env.userData, 'archive-registry.json'), before = fs.readFileSync(filename);
+    const outcomes = [
+        ['location_unavailable', 'location_missing'], ['identity_mismatch', 'archive_id_mismatch'],
+        ['unsupported', 'unsupported_schema'], ['incomplete', 'import_incomplete'],
+        ['integrity_issue', 'original_missing'], ['check_failed', 'archive_busy'],
+    ];
+    for (const [state, reason] of outcomes) {
+        env.service.assess = async () => ({ state, reason, summary: null, provenance: null, archiveId: null });
+        env.controller.check('archive-one'); await tick(); await tick();
+        const item = env.controller.list().archives[0];
+        assert.equal(item.state, state); assert.equal(item.reason, reason);
+        await assert.rejects(env.controller.open(item.archiveId), { code: 'archive_not_ready' });
+        await assert.rejects(env.controller.messages(item.archiveId, null), { code: 'archive_not_ready' });
+        await assert.rejects(env.controller.body(item.archiveId, 1, null), { code: 'archive_not_ready' });
+        assert.deepEqual(fs.readFileSync(filename), before);
+    }
+    env.service.assess = async () => { throw new Error('private path and diagnostic'); };
+    env.controller.check('archive-one'); await tick(); await tick();
+    assert.equal(env.controller.list().archives[0].reason, 'assessment_unavailable');
+    assert.ok(!JSON.stringify(env.controller.list()).includes(env.root));
+    env.service.assess = async () => ready('archive-one');
+    assert.equal(env.controller.list().archives[0].state, 'check_failed');
+    env.controller.check('archive-one'); await tick(); await tick();
+    assert.equal((await env.controller.open('archive-one')).state, 'ready');
+});
+
+test('import waits for active check and pauses the remaining startup queue', async t => {
+    const assessment = deferred(), importer = deferred(), calls = [];
+    const env = setup(t, { service: {
+        assess: async (_dest, { expectedArchiveId: id }) => {
+            calls.push(`check:${id}`); if (id === 'one') await assessment.promise; return ready(id);
+        },
+        importArchive: async () => { calls.push('import'); await importer.promise; return ready('archive-one').summary; },
+    } });
+    register(env, ['one', 'two']); env.controller.list(); await tick();
+    const importing = env.controller.add({});
+    await tick(); assert.deepEqual(calls, ['check:one']);
+    assessment.resolve(); await tick(); await tick();
+    assert.deepEqual(calls, ['check:one', 'import']);
+    importer.resolve(); await importing; await tick();
+    assert.deepEqual(calls, ['check:one', 'import', 'check:two']);
+});
+
+test('forget and destination replacement invalidate late assessment responses', async t => {
+    const jobs = [];
+    const env = setup(t, { service: { assess: () => { const job = deferred(); jobs.push(job); return job.promise; } } });
+    register(env); env.controller.list(); await tick();
+    const opening = env.controller.open('archive-one');
+    env.controller.forget('archive-one');
+    await assert.rejects(opening, { code: 'archive_not_found' });
+    jobs[0].resolve(ready('archive-one')); await tick();
+    assert.equal(env.controller.list().archives.length, 0);
+    register(env); env.controller.list(); await tick();
+    env.registry.update(data => { data.archives[0].destination = path.join(env.parent, 'replacement'); });
+    env.controller.list(); jobs[1].resolve(ready('archive-one')); await tick();
+    assert.notEqual(env.controller.list().archives[0].state, 'ready');
+    jobs[2].resolve({ state: 'location_unavailable', reason: 'location_missing', summary: null }); await tick();
+    assert.equal(env.controller.list().archives[0].state, 'location_unavailable');
 });

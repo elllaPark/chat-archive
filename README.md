@@ -355,11 +355,28 @@ Queries still run the existing archive inspection, whose inventory/manifest
 memory and I/O costs are not eliminated by paged message reads. No measured
 20 GB performance or new native Windows/exFAT validation is claimed here.
 
-## Read-Only Archive Assessment (Backend Only)
+## Archive Availability And Read-Only Assessment
 
 The trusted main-process service now provides
-`service.assess(destination, { expectedArchiveId, expectedSource })`. It is not
-exposed to the renderer or connected to startup/reconnect controls yet.
+`service.assess(destination, { expectedArchiveId, expectedSource })`. Its raw path
+API stays main-only. Startup lists managed archives as unchecked and queues one
+read-only assessment at a time; selecting an archive prioritizes its queued check.
+The sidebar displays checking, ready, location unavailable, identity mismatch,
+unsupported, incomplete, integrity issue or check failed. Only ready archives can
+open. The header recheck icon retries the selected saved location explicitly.
+
+Observations and revision numbers are session-only, separate from the unchanged
+persisted associations. `archivesAPI.check(archiveId)` accepts only a registered
+ID; `onAvailability` notifications contain only a revision. Imports wait for an
+active assessment and pause subsequent queued checks. A failed check never removes
+an association, repairs files, retries an import or changes the saved destination.
+Legacy caches still require reimport; pending jobs still require explicit retry.
+Relocation/reconnect and pending reconciliation are not implemented yet.
+
+Message/body reads keep backend validation. A read failure clears stale chat/body
+content and requests a new observation without automatically retrying the read.
+Other archives finishing background checks do not reset the selected chat page.
+No periodic filesystem watching or full-hash startup scan is performed.
 
 ```bash
 PYTHONPATH=src python3 -m archive --machine assess /absolute/archive
@@ -407,7 +424,10 @@ The optional Playwright smoke test launches a real Electron window in a GUI
 session with temporary synthetic exports and userData. Picker/confirmation
 responses are mocked in main; it exercises real preload/IPC, Python import,
 registration, paged chat, full-body chunks, stale-response guards and restart
-without the source. It saves desktop/narrow screenshots to a temporary folder
+without the source. It also checks offline startup, restored-path recheck,
+disconnect during reading and reversed startup list replies. Additional injected
+observations exercise all blocked UI states without damaging archive files.
+It saves desktop/narrow screenshots to a temporary folder
 (or `CHAT_ARCHIVE_ARTIFACTS`). Native folder-dialog interaction and Windows UI
 must still be checked separately. Personal exports and the real app registry
 are not used. For a manual isolated run, set `CHAT_ARCHIVE_USER_DATA` to a new
