@@ -12,10 +12,26 @@ document.addEventListener('DOMContentLoaded', () => {
         registry_unavailable: 'The archive list could not be read.', registry_save_failed: 'The archive list could not be saved. Retry the pending import.',
         archive_identity_mismatch: 'The archive identity does not match.', archive_not_found: 'Archive not found.',
         legacy_reimport_required: 'This legacy cache requires reimport.', backend_timeout: 'The archive took too long to respond. Try again.',
+        archive_not_ready: 'This archive is not ready to open.',
+    };
+    const states = {
+        unchecked: 'Waiting to check', checking: 'Checking archive', ready: 'Ready',
+        location_unavailable: 'Location unavailable', identity_mismatch: 'Archive identity mismatch',
+        unsupported: 'Unsupported archive', incomplete: 'Import incomplete',
+        integrity_issue: 'Archive integrity issue', check_failed: 'Could not check archive',
+        reimport_required: 'Reimport required',
+    };
+    const reasons = {
+        location_missing: 'The saved folder was not found.', location_inaccessible: 'The saved folder cannot be accessed.',
+        location_not_directory: 'The saved location is not a folder.',
+        archive_busy: 'The archive is in use or has an active journal.',
+        assessment_unavailable: 'The check could not complete.',
     };
     let current = null, page = null, epoch = 0, loading = false;
     let body = null, bodyEpoch = 0, bodyLoading = false;
     let importStatus = { busy: false, phase: 'idle' }, awaitingImport = false;
+    let entries = new Map(), lastList = null, revision = -1, refreshRequest = 0, appliedRequest = 0;
+    let selectedState = null, waitingForReady = false;
 
     function unwrap(reply) {
         if (!reply?.ok) throw new Error(errors[reply?.error?.code] || 'The archive operation failed. Its files were retained.');
@@ -27,14 +43,68 @@ document.addEventListener('DOMContentLoaded', () => {
         $('firstPage').disabled = loading || !page || page.number === 1;
         $('previousPage').disabled = loading || !page?.previous.length;
         $('nextPage').disabled = loading || !page?.next;
-        $('forgetArchive').disabled = loading || !current || !page || importStatus.busy;
+        const entry = entries.get(current), managed = entry?.kind === 'managed';
+        $('forgetArchive').disabled = !managed || importStatus.busy || awaitingImport;
+        $('checkArchive').disabled = !managed || importStatus.busy || awaitingImport ||
+            entry.state === 'checking' || entry.state === 'unchecked';
         $('filePick').disabled = importStatus.busy || awaitingImport;
+        $('activity').hidden = !importStatus.busy && !loading && !['checking', 'unchecked'].includes(entry?.state);
         chat.setAttribute('aria-busy', String(loading));
     }
     function closeBody() {
         bodyEpoch++; body = null;
         if (dialog.open) dialog.close();
         $('bodyText').textContent = '';
+    }
+    function clearChat() {
+        epoch++; loading = false; page = null; closeBody(); chat.replaceChildren();
+        $('pageLabel').textContent = '0 messages';
+    }
+    function showAvailability(entry) {
+        if (importStatus.busy) return;
+        const state = entry.kind === 'legacy' ? 'reimport_required' : entry.state;
+        const reason = reasons[entry.reason];
+        status((states[state] || states.check_failed) + (reason ? `. ${reason}` : ''),
+            !['ready', 'checking', 'unchecked'].includes(state));
+    }
+    async function selectArchive(entry) {
+        clearChat(); current = entry.archiveId; selectedState = null; waitingForReady = true;
+        $('archiveTitle').textContent = entry.label;
+        for (const button of $('archiveList').children) button.setAttribute('aria-current', String(button.dataset.id === current));
+        await applyAvailability();
+        // Selecting an unchecked/queued archive moves it ahead of background work.
+        if (['unchecked', 'checking'].includes(entries.get(current)?.state)) {
+            try { unwrap(await api.check(current)); await refresh(); } catch (error) { report(error); }
+        }
+    }
+    async function applyAvailability() {
+        const entry = entries.get(current);
+        if (!entry) {
+            if (current) {
+                clearChat(); current = null; waitingForReady = false; selectedState = null;
+                $('archiveTitle').textContent = 'Chat';
+                if (!importStatus.busy) status('Archive no longer registered');
+            }
+            controls(); return;
+        }
+        const state = entry.kind === 'legacy' ? 'reimport_required' : entry.state;
+        if (state !== selectedState) {
+            if (state !== 'ready') clearChat();
+            selectedState = state;
+        }
+        if (state !== 'ready') showAvailability(entry);
+        controls();
+        if (state === 'ready' && waitingForReady) {
+            waitingForReady = false;
+            await openArchive(entry);
+        }
+    }
+    async function recheck(reopen = true) {
+        const id = current;
+        clearChat(); waitingForReady = reopen;
+        if (!importStatus.busy) status('Checking archive');
+        try { unwrap(await api.check(id)); if (current === id) await refresh(); }
+        catch (error) { if (current === id) report(error); }
     }
     function labelTimestamp(timestamp) {
         if (timestamp === null) return { date: 'Time unknown', time: '' };
@@ -87,7 +157,12 @@ document.addEventListener('DOMContentLoaded', () => {
             $('pageLabel').textContent = `Page ${model.number} · ${result.messages.length}`;
             chat.scrollTop = model.scroll || 0;
             if (!importStatus.busy) status('Archive ready');
-        } catch (error) { if (request === epoch) report(error); }
+        } catch (error) {
+            if (request === epoch) {
+                // A disconnected drive must not leave an old page looking current.
+                await recheck(false); if (current === id) report(error);
+            }
+        }
         finally { if (request === epoch) { loading = false; controls(); } }
     }
     async function openArchive(entry) {
@@ -95,23 +170,39 @@ document.addEventListener('DOMContentLoaded', () => {
         closeBody(); current = entry.archiveId; page = null; loading = true;
         $('archiveTitle').textContent = entry.label; chat.replaceChildren(); controls();
         for (const button of $('archiveList').children) button.setAttribute('aria-current', String(button.dataset.id === current));
-        if (entry.kind === 'legacy') { loading = false; status(errors.legacy_reimport_required, true); controls(); return; }
         status('Opening archive…');
         try {
             unwrap(await api.open(current));
             if (request !== epoch) return;
             await loadPage({ cursor: null, previous: [], number: 1 });
-        } catch (error) { if (request === epoch) { loading = false; report(error); controls(); } }
+        } catch (error) { if (request === epoch) {
+            await recheck(false); if (current === entry.archiveId) report(error); controls();
+        } }
     }
     async function refresh(autoOpen = false) {
+        const request = ++refreshRequest;
         const result = unwrap(await api.list());
+        // A slower old list response must not undo a newer availability event.
+        if (request < appliedRequest || result.revision < revision) {
+            // Startup's auto-selection still applies when its list reply loses
+            // a race to a newer observation; select from the accepted snapshot.
+            if (autoOpen && !current) {
+                const latest = [...entries.values()].filter(entry => entry.kind === 'managed').at(-1);
+                if (latest) await selectArchive(latest);
+            }
+            return lastList;
+        }
+        appliedRequest = request; revision = result.revision; lastList = result;
+        entries = new Map(result.archives.map(entry => [entry.archiveId, entry]));
         const list = document.createDocumentFragment();
         for (const entry of result.archives) {
             const button = document.createElement('button'); button.className = 'archive-entry'; button.dataset.id = entry.archiveId;
             button.setAttribute('aria-current', String(entry.archiveId === current));
+            button.dataset.state = entry.state;
             const label = document.createElement('span'); label.textContent = entry.label;
-            const meta = document.createElement('small'); meta.textContent = entry.kind === 'legacy' ? 'Reimport required' : `${entry.messageCount} messages`;
-            button.append(label, meta); button.addEventListener('click', () => openArchive(entry)); list.append(button);
+            const meta = document.createElement('small'); meta.textContent = entry.kind === 'legacy' ? 'Reimport required' :
+                `${states[entry.state] || states.check_failed} · ${entry.messageCount} messages`;
+            button.append(label, meta); button.addEventListener('click', () => selectArchive(entries.get(entry.archiveId)).catch(report)); list.append(button);
         }
         $('archiveList').replaceChildren(list);
         const pending = document.createDocumentFragment();
@@ -126,8 +217,9 @@ document.addEventListener('DOMContentLoaded', () => {
         $('pendingList').replaceChildren(pending);
         if (autoOpen && !current) {
             const latest = result.archives.filter(entry => entry.kind === 'managed').at(-1);
-            if (latest) await openArchive(latest);
+            if (latest) await selectArchive(latest);
         }
+        await applyAvailability();
         return result;
     }
     async function runImport(action) {
@@ -138,14 +230,13 @@ document.addEventListener('DOMContentLoaded', () => {
             const list = await refresh();
             if (result.archiveId) {
                 const entry = list.archives.find(item => item.archiveId === result.archiveId);
-                if (entry) await openArchive(entry);
+                if (entry) await selectArchive(entry);
             }
         } catch (error) { report(error); }
         finally { awaitingImport = false; controls(); refresh().catch(report); }
     }
     function importUpdate(next) {
         importStatus = next;
-        $('activity').hidden = !next.busy;
         if (next.phase === 'selecting') status('Selecting folders…');
         if (next.phase === 'importing') status('Importing and verifying…');
         if (next.phase === 'failed') status(errors[next.error] || 'Import failed. Retry the pending import.', true);
@@ -155,7 +246,7 @@ document.addEventListener('DOMContentLoaded', () => {
         refresh().then(result => {
             if (!awaitingImport && next.phase === 'completed' && !next.busy) {
                 const entry = result.archives.find(item => item.archiveId === next.archiveId);
-                if (entry && current !== entry.archiveId) return openArchive(entry);
+                if (entry && current !== entry.archiveId) return selectArchive(entry);
             }
         }).catch(report);
     }
@@ -176,7 +267,9 @@ document.addEventListener('DOMContentLoaded', () => {
             $('bodyText').scrollTop = model.scroll || 0;
             $('bodyStatus').textContent = result.complete ? 'End of message' : 'Message continues';
             $('bodyLabel').textContent = `Part ${model.number}`;
-        } catch (error) { if (request === bodyEpoch) $('bodyStatus').textContent = error.message; }
+        } catch (error) { if (request === bodyEpoch) {
+            await recheck(false); if (current === id) report(error);
+        } }
         finally { if (request === bodyEpoch) { bodyLoading = false; bodyControls(); } }
     }
     function openBody(message) {
@@ -192,6 +285,7 @@ document.addEventListener('DOMContentLoaded', () => {
         return { ...model, ...item, previous };
     }
     $('filePick').addEventListener('click', () => runImport(() => api.add()));
+    $('checkArchive').addEventListener('click', () => recheck());
     $('firstPage').addEventListener('click', () => loadPage({ cursor: null, previous: [], number: 1 }));
     $('nextPage').addEventListener('click', () => loadPage(nextModel(page, chat.scrollTop)));
     $('previousPage').addEventListener('click', () => loadPage(previousModel(page)));
@@ -203,7 +297,7 @@ document.addEventListener('DOMContentLoaded', () => {
     $('forgetArchive').addEventListener('click', async () => {
         if (!window.confirm('Remove this archive from the list? Its files will not be deleted.')) return;
         try {
-            unwrap(await api.forget(current)); epoch++; closeBody(); current = null; page = null;
+            unwrap(await api.forget(current)); clearChat(); current = null; waitingForReady = false; selectedState = null;
             chat.replaceChildren(); $('archiveTitle').textContent = 'Chat'; $('pageLabel').textContent = '0 messages';
             status('Archive forgotten'); controls(); await refresh();
         } catch (error) { report(error); }
@@ -212,7 +306,8 @@ document.addEventListener('DOMContentLoaded', () => {
     document.addEventListener('dragover', event => event.preventDefault());
     document.addEventListener('drop', event => event.preventDefault());
     const unsubscribe = api.onImportStatus(importUpdate);
-    window.addEventListener('beforeunload', unsubscribe, { once: true });
+    const unsubscribeAvailability = api.onAvailability(() => { refresh().catch(report); });
+    window.addEventListener('beforeunload', () => { unsubscribe(); unsubscribeAvailability(); }, { once: true });
     (async () => {
         try { importUpdate(unwrap(await api.status())); await refresh(true); }
         catch (error) { report(error); }

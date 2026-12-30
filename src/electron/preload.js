@@ -7,6 +7,7 @@ contextBridge.exposeInMainWorld('archivesAPI', {
     list: () => invoke('archives:list'),
     add: () => invoke('archives:add'),
     status: () => invoke('archives:status'),
+    check: id => invoke('archives:check', id),
     resume: id => invoke('archives:resume', id),
     open: id => invoke('archives:open', id),
     messages: (id, cursor = null) => invoke('archives:messages', id, cursor),
@@ -16,5 +17,10 @@ contextBridge.exposeInMainWorld('archivesAPI', {
         const listener = (_event, status) => callback(status);
         ipcRenderer.on('archives:import-status', listener);
         return () => ipcRenderer.removeListener('archives:import-status', listener);
+    },
+    onAvailability(callback) {
+        const listener = (_event, change) => callback(change);
+        ipcRenderer.on('archives:availability', listener);
+        return () => ipcRenderer.removeListener('archives:availability', listener);
     },
 });

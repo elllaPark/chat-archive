@@ -11,6 +11,8 @@ h1 { font-size: 16px; } h2 { font-size: 17px; }
 .body-right { min-width: 0; min-height: 0; display: grid; grid-template-rows: 60px auto minmax(0, 1fr) 48px; }
 header { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 12px 20px; border-bottom: 1px solid #e1e5e7; }
 header h2 { min-width: 0; overflow-wrap: anywhere; max-height: 42px; overflow: auto; }
+.archive-actions { display: flex; gap: 4px; flex-shrink: 0; }
+.recheck { font-size: 24px; line-height: 32px; padding: 0; }
 .icon { flex: 0 0 32px; width: 32px; height: 32px; background-color: transparent; background-position: center; background-repeat: no-repeat; background-size: 21px; }
 .icon:hover:not(:disabled) { background-color: #e4e9ec; }
 .add-file { background-image: url(./img/message-add.png); }
@@ -21,6 +23,10 @@ header h2 { min-width: 0; overflow-wrap: anywhere; max-height: 42px; overflow: a
 .archive-entry[aria-current="true"] { background: #dbe9ed; }
 .archive-entry:hover { background: #e5ecef; }
 .archive-entry small { display: block; color: #667178; margin-top: 4px; font-size: 11px; }
+.archive-entry[data-state="ready"] small { color: #276646; }
+.archive-entry[data-state="location_unavailable"] small,
+.archive-entry[data-state="identity_mismatch"] small,
+.archive-entry[data-state="integrity_issue"] small { color: #a52536; }
 #pendingList { margin-top: 18px; border-top: 1px solid #d9dfe2; }
 .pending-entry { display: flex; align-items: center; gap: 8px; padding: 10px 4px; }
 .pending-entry span { flex: 1; min-width: 0; overflow-wrap: anywhere; }
